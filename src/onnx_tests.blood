@@ -1,0 +1,179 @@
+namespace onnx
+
+priv fn approx_eq(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+test "FastBlas matches blas.Pure on sgemm with transpositions and alpha/beta" {
+    let a: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32] // 2x3
+    let b: Vec<f32> = [7.0f32, 8.0f32, 9.0f32, 10.0f32, 11.0f32, 12.0f32] // 3x2
+    let c_fast: Vec<f32> = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let c_ref: Vec<f32> = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+
+    provide { FastBlas } {
+        blas.Blas.sgemm(.NoTrans, .NoTrans, 2u64, 2u64, 3u64, 2.0f32, a.view_of(), 3u64, b.view_of(), 2u64, 0.5f32, mut c_fast.slice_mut(0u64, 4u64), 2u64)?
+    }
+    provide { blas.Ref } {
+        blas.Blas.sgemm(.NoTrans, .NoTrans, 2u64, 2u64, 3u64, 2.0f32, a.view_of(), 3u64, b.view_of(), 2u64, 0.5f32, mut c_ref.slice_mut(0u64, 4u64), 2u64)?
+    }
+    for i in 0u64..4u64 {
+        assert approx_eq(c_fast[i], c_ref[i], 1e-4f32)
+    }
+
+    // TransB: [2x3] * [2x3]^T -> [2x2]
+    let c2_fast: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let c2_ref: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    provide { FastBlas } {
+        blas.Blas.sgemm(.NoTrans, .Trans, 2u64, 2u64, 3u64, 1.0f32, a.view_of(), 3u64, a.view_of(), 3u64, 0.0f32, mut c2_fast.slice_mut(0u64, 4u64), 2u64)?
+    }
+    provide { blas.Ref } {
+        blas.Blas.sgemm(.NoTrans, .Trans, 2u64, 2u64, 3u64, 1.0f32, a.view_of(), 3u64, a.view_of(), 3u64, 0.0f32, mut c2_ref.slice_mut(0u64, 4u64), 2u64)?
+    }
+    for i in 0u64..4u64 {
+        assert approx_eq(c2_fast[i], c2_ref[i], 1e-4f32)
+    }
+}
+
+test "compile_graph and run_fast execute Gemm + Relu + Softmax MLP" {
+    let inits: Map<str, Tensor> = Map.new()
+    // W: [2, 3], transB=1 -> X[1, 3] * W^T[3, 2] + B[2]
+    inits.insert("W", Tensor.from_f32([2u64, 3u64], [1.0f32, 0.0f32, -1.0f32, 0.0f32, 2.0f32, 1.0f32]))
+    inits.insert("B", Tensor.from_f32([2u64], [0.5f32, -0.5f32]))
+
+    let g = Graph {
+        name: "mlp",
+        inputs: ["x"],
+        outputs: ["probs"],
+        initializers: move inits,
+        nodes: [
+            Node {
+                inputs: ["x", "W", "B"],
+                outputs: ["h0"],
+                op_type: "Gemm",
+                attrs: [
+                    Attr { name: "transB", i: .Some(1i64) },
+                ],
+            },
+            Node {
+                inputs: ["h0"],
+                outputs: ["h1"],
+                op_type: "Relu",
+            },
+            Node {
+                inputs: ["h1"],
+                outputs: ["probs"],
+                op_type: "Softmax",
+                attrs: [
+                    Attr { name: "axis", i: .Some(-1i64) },
+                ],
+            },
+        ],
+    }
+
+    let compiled = compile_graph(g)?
+    let outs = compiled.run_fast([
+        ("x", Tensor.from_f32([1u64, 3u64], [2.0f32, 1.0f32, 3.0f32])),
+    ])?
+    assert outs.len() == 1u64
+    assert outs[0].shape == [1u64, 2u64]
+    // h0 = [2 - 3 + 0.5, 2 + 3 - 0.5] = [-0.5, 4.5]; Relu -> [0.0, 4.5]
+    // softmax([0.0, 4.5]) ~= [0.01098694, 0.98901306]
+    assert approx_eq(outs[0].f32s[0] + outs[0].f32s[1], 1.0f32, 1e-5f32)
+    assert approx_eq(outs[0].f32s[1], 0.989013f32, 1e-4f32)
+}
+
+test "compile_graph executes Conv1d, LayerNormalization, and ReduceMean" {
+    let inits: Map<str, Tensor> = Map.new()
+    // Conv1d weight [O=1, I=1, K=3], bias [1]
+    inits.insert("w", Tensor.from_f32([1u64, 1u64, 3u64], [1.0f32, 2.0f32, 1.0f32]))
+    inits.insert("b", Tensor.from_f32([1u64], [0.0f32]))
+    inits.insert("ln_scale", Tensor.from_f32([3u64], [1.0f32, 1.0f32, 1.0f32]))
+    inits.insert("ln_bias", Tensor.from_f32([3u64], [0.0f32, 0.0f32, 0.0f32]))
+
+    let g = Graph {
+        name: "conv_ln",
+        inputs: ["x"],
+        outputs: ["out", "mean"],
+        initializers: move inits,
+        nodes: [
+            Node {
+                inputs: ["x", "w", "b"],
+                outputs: ["c"],
+                op_type: "Conv",
+                attrs: [
+                    Attr { name: "strides", ints: [1i64] },
+                    Attr { name: "pads", ints: [1i64, 1i64] },
+                ],
+            },
+            Node {
+                inputs: ["c", "ln_scale", "ln_bias"],
+                outputs: ["out"],
+                op_type: "LayerNormalization",
+                attrs: [
+                    Attr { name: "axis", i: .Some(-1i64) },
+                    Attr { name: "epsilon", f: .Some(1e-5f32) },
+                ],
+            },
+            Node {
+                inputs: ["out"],
+                outputs: ["mean"],
+                op_type: "ReduceMean",
+                attrs: [
+                    Attr { name: "axes", ints: [-1i64] },
+                    Attr { name: "keepdims", i: .Some(0i64) },
+                ],
+            },
+        ],
+    }
+
+    let compiled = compile_graph(g)?
+    let outs = compiled.run_fast([
+        ("x", Tensor.from_f32([1u64, 1u64, 3u64], [1.0f32, 2.0f32, 3.0f32])),
+    ])?
+    assert outs.len() == 2u64
+    assert outs[0].shape == [1u64, 1u64, 3u64]
+    // Mean of LayerNorm output across last axis is 0
+    assert approx_eq(outs[1].f32s[0], 0.0f32, 1e-4f32)
+}
+
+test "decode_model parses minimal ONNX ModelProto bytes and executes" {
+    // Hand-encode minimal ONNX ModelProto:
+    //   ModelProto { ir_version: 8, graph: GraphProto { name: "id_add", input: ["x"], output: ["y"], node: [Add(x, x -> y)] } }
+    let node_w = proto.Writer.new()
+    node_w.string(1u32, "x")
+    node_w.string(1u32, "x")
+    node_w.string(2u32, "y")
+    node_w.string(4u32, "Add")
+    let node_bytes = node_w.finish()
+
+    let vi_x = proto.Writer.new()
+    vi_x.string(1u32, "x")
+    let vi_x_bytes = vi_x.finish()
+
+    let vi_y = proto.Writer.new()
+    vi_y.string(1u32, "y")
+    let vi_y_bytes = vi_y.finish()
+
+    let graph_w = proto.Writer.new()
+    graph_w.bytes(1u32, node_bytes.view_of())
+    graph_w.string(2u32, "id_add")
+    graph_w.bytes(11u32, vi_x_bytes.view_of())
+    graph_w.bytes(12u32, vi_y_bytes.view_of())
+    let graph_bytes = graph_w.finish()
+
+    let model_w = proto.Writer.new()
+    model_w.int64(1u32, 8i64)
+    model_w.bytes(7u32, graph_bytes.view_of())
+    let model_bytes = model_w.finish()
+
+    let model = decode_model(model_bytes.view_of())?
+    assert model.ir_version == 8i64
+    assert model.graph.name == "id_add"
+
+    let compiled = compile_model_bytes(model_bytes.view_of())?
+    let outs = compiled.run_fast([
+        ("x", Tensor.from_f32([3u64], [1.5f32, -2.0f32, 4.25f32])),
+    ])?
+    assert outs.len() == 1u64
+    assert outs[0].f32s == [3.0f32, -4.0f32, 8.5f32]
+}

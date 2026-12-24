@@ -1,0 +1,289 @@
+/// Pure-Blood ONNX graph execution engine.
+namespace onnx
+
+// ---- Graph Execution Engine -------------------------------------------------
+
+priv fn get_slot(vals: [Option<Tensor>], consts: [Option<Tensor>], slot: u64) -> view Tensor fails { Error } {
+    if slot >= vals.len() {
+        fail Error.InferenceFailed { message: "slot ${slot} out of bounds" }
+    }
+    if vals[slot] is .Some(t) {
+        return t
+    }
+    if consts[slot] is .Some(c) {
+        return c
+    }
+    fail Error.InferenceFailed { message: "missing tensor value at slot ${slot}" }
+}
+
+priv fn get_opt_slot(vals: [Option<Tensor>], consts: [Option<Tensor>], inputs: [u64], idx: u64) -> Option<view Tensor> {
+    if idx >= inputs.len() { return .None }
+    let s = inputs[idx]
+    if s == std.u64.MAX || s >= vals.len() { return .None }
+    if vals[s] is .Some(t) { return .Some(t) }
+    if consts[s] is .Some(c) { return .Some(c) }
+    .None
+}
+
+/// Runs `graph` with `named_inputs`, returning the graph's output tensors in order.
+pub fn CompiledGraph.run(
+    graph: CompiledGraph,
+    named_inputs: [(str, Tensor)],
+) -> Vec<Tensor> needs { blas.Blas } fails { Error } {
+    let vals: Vec<Option<Tensor>> = Vec.with_capacity(graph.num_slots)
+    for _ in 0u64..graph.num_slots {
+        vals.push(.None)
+    }
+    for i in 0u64..named_inputs.len() {
+        let (nm, t) = named_inputs[i]
+        if graph.input_slots.lookup(nm) is .Some(sid) {
+            vals[sid] = .Some(clone_tensor(t))
+        }
+    }
+
+    let consts = graph.constants.view_of()
+    for ni in 0u64..graph.nodes.len() {
+        let node = graph.nodes[ni]
+        let ins = node.inputs.view_of()
+        let outs = node.outputs.view_of()
+        match node.op {
+            .Constant { .. } => ()
+            .ConstantOfShape { fill_int, fill_f32, fill_i64 } => {
+                let sh_t = get_slot(vals.view_of(), consts, ins[0])?
+                let sh: Vec<u64> = Vec.with_capacity(sh_t.i64s.len())
+                let total: u64 = 1u64
+                for v in sh_t.i64s {
+                    let d = v.to_u64()
+                    sh.push(d)
+                    total *= d
+                }
+                let res = if fill_int {
+                    let arr: Vec<i64> = Vec.with_capacity(total)
+                    for _ in 0u64..total { arr.push(fill_i64) }
+                    Tensor.from_i64(move sh, move arr)
+                } else {
+                    let arr: Vec<f32> = Vec.with_capacity(total)
+                    for _ in 0u64..total { arr.push(fill_f32) }
+                    Tensor.from_f32(move sh, move arr)
+                }
+                vals[outs[0]] = .Some(move res)
+            }
+            .Cast { to } => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let res: Tensor = if to == DTYPE_FLOAT {
+                    if !x.is_int {
+                        clone_tensor(x)
+                    } else {
+                        let out: Vec<f32> = Vec.with_capacity(x.i64s.len())
+                        for v in x.i64s { out.push(v.to_f32()) }
+                        Tensor.from_f32(x.shape.clone(), move out)
+                    }
+                } else {
+                    if x.is_int {
+                        clone_tensor(x)
+                    } else {
+                        let out: Vec<i64> = Vec.with_capacity(x.f32s.len())
+                        for v in x.f32s { out.push(v.to_i64()) }
+                        Tensor.from_i64(x.shape.clone(), move out)
+                    }
+                }
+                vals[outs[0]] = .Some(move res)
+            }
+            .Shape { start, end_opt } => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let rank = x.shape.len().to_i64()
+                let s = clamp_slice_bound(start, rank, 0i64, rank)
+                let e = match end_opt {
+                    .Some(ev) => clamp_slice_bound(ev, rank, 0i64, rank),
+                    .None => rank,
+                }
+                let arr: Vec<i64> = []
+                if e > s {
+                    for d in s.to_u64()..e.to_u64() {
+                        arr.push(x.shape[d].to_i64())
+                    }
+                }
+                let n = arr.len()
+                vals[outs[0]] = .Some(Tensor.from_i64([n], move arr))
+            }
+            .Equal => {
+                let a = get_slot(vals.view_of(), consts, ins[0])?
+                let b = get_slot(vals.view_of(), consts, ins[1])?
+                let eq = if a.is_int && b.is_int && !a.i64s.is_empty() && !b.i64s.is_empty() {
+                    if a.i64s[0] == b.i64s[0] { 1i64 } else { 0i64 }
+                } else {
+                    0i64
+                }
+                vals[outs[0]] = .Some(Tensor.from_i64([], [eq]))
+            }
+            .Reshape { allowzero } => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let sh = get_slot(vals.view_of(), consts, ins[1])?
+                vals[outs[0]] = .Some(exec_reshape(x, sh, allowzero)?)
+            }
+            .Transpose { perm } => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                vals[outs[0]] = .Some(exec_transpose(x, perm.view_of())?)
+            }
+            .Slice => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let st = get_slot(vals.view_of(), consts, ins[1])?
+                let en = get_slot(vals.view_of(), consts, ins[2])?
+                let ax = get_opt_slot(vals.view_of(), consts, ins, 3u64)
+                let sp = get_opt_slot(vals.view_of(), consts, ins, 4u64)
+                vals[outs[0]] = .Some(exec_slice(x, st, en, ax, sp)?)
+            }
+            .Concat { axis } => {
+                let list: Vec<Tensor> = Vec.with_capacity(ins.len())
+                for k in 0u64..ins.len() {
+                    let t = get_slot(vals.view_of(), consts, ins[k])?
+                    list.push(clone_tensor(t))
+                }
+                vals[outs[0]] = .Some(exec_concat(list.view_of(), axis)?)
+            }
+            .Split { axis } => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let sp = get_opt_slot(vals.view_of(), consts, ins, 1u64)
+                let parts = exec_split(x, sp, axis, outs.len())?
+                let oi: u64 = 0u64
+                for p in move parts {
+                    vals[outs[oi]] = .Some(move p)
+                    oi += 1u64
+                }
+            }
+            .Gather { axis } => {
+                let d = get_slot(vals.view_of(), consts, ins[0])?
+                let idx = get_slot(vals.view_of(), consts, ins[1])?
+                vals[outs[0]] = .Some(exec_gather(d, idx, axis)?)
+            }
+            .Unsqueeze => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let ax = get_slot(vals.view_of(), consts, ins[1])?
+                vals[outs[0]] = .Some(exec_unsqueeze(x, ax)?)
+            }
+            .Squeeze => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let ax = get_opt_slot(vals.view_of(), consts, ins, 1u64)
+                vals[outs[0]] = .Some(exec_squeeze(x, ax)?)
+            }
+            .Pad { mode_reflect } => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let pads = get_slot(vals.view_of(), consts, ins[1])?
+                vals[outs[0]] = .Some(exec_pad(x, pads, mode_reflect)?)
+            }
+            .Conv1d { stride, pad_l, pad_r } => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let w = get_slot(vals.view_of(), consts, ins[1])?
+                let b = get_opt_slot(vals.view_of(), consts, ins, 2u64)
+                vals[outs[0]] = .Some(exec_conv1d(x, w, b, stride, pad_l, pad_r)?)
+            }
+            .MatMul => {
+                let a = get_slot(vals.view_of(), consts, ins[0])?
+                let b = get_slot(vals.view_of(), consts, ins[1])?
+                vals[outs[0]] = .Some(exec_matmul(a, b)?)
+            }
+            .Gemm { alpha, beta, trans_a, trans_b } => {
+                let a = get_slot(vals.view_of(), consts, ins[0])?
+                let b = get_slot(vals.view_of(), consts, ins[1])?
+                let c = get_opt_slot(vals.view_of(), consts, ins, 2u64)
+                vals[outs[0]] = .Some(exec_gemm(a, b, c, alpha, beta, trans_a, trans_b)?)
+            }
+            .Add => {
+                let a = get_slot(vals.view_of(), consts, ins[0])?
+                let b = get_slot(vals.view_of(), consts, ins[1])?
+                let res = if a.is_int { exec_binary_i64(0u8, a, b)? } else { exec_binary_f32(0u8, a, b)? }
+                vals[outs[0]] = .Some(move res)
+            }
+            .Mul => {
+                let a = get_slot(vals.view_of(), consts, ins[0])?
+                let b = get_slot(vals.view_of(), consts, ins[1])?
+                let res = if a.is_int { exec_binary_i64(1u8, a, b)? } else { exec_binary_f32(1u8, a, b)? }
+                vals[outs[0]] = .Some(move res)
+            }
+            .Div => {
+                let a = get_slot(vals.view_of(), consts, ins[0])?
+                let b = get_slot(vals.view_of(), consts, ins[1])?
+                let res = if a.is_int { exec_binary_i64(2u8, a, b)? } else { exec_binary_f32(2u8, a, b)? }
+                vals[outs[0]] = .Some(move res)
+            }
+            .Pow => {
+                let a = get_slot(vals.view_of(), consts, ins[0])?
+                let b = get_slot(vals.view_of(), consts, ins[1])?
+                vals[outs[0]] = .Some(exec_binary_f32(3u8, a, b)?)
+            }
+            .Sqrt => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let out: Vec<f32> = Vec.with_capacity(x.f32s.len())
+                for v in x.f32s { out.push(std.f32.sqrt(v)) }
+                vals[outs[0]] = .Some(Tensor.from_f32(x.shape.clone(), move out))
+            }
+            .Erf => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let out: Vec<f32> = Vec.with_capacity(x.f32s.len())
+                for v in x.f32s { out.push(std.f32.erf(v)) }
+                vals[outs[0]] = .Some(Tensor.from_f32(x.shape.clone(), move out))
+            }
+            .Relu => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let out: Vec<f32> = Vec.with_capacity(x.f32s.len())
+                for v in x.f32s { out.push(if v > 0.0f32 { v } else { 0.0f32 }) }
+                vals[outs[0]] = .Some(Tensor.from_f32(x.shape.clone(), move out))
+            }
+            .Sigmoid => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let out: Vec<f32> = Vec.with_capacity(x.f32s.len())
+                for v in x.f32s { out.push(1.0f32 / (1.0f32 + std.f32.exp(-v))) }
+                vals[outs[0]] = .Some(Tensor.from_f32(x.shape.clone(), move out))
+            }
+            .Tanh => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let out: Vec<f32> = Vec.with_capacity(x.f32s.len())
+                for v in x.f32s { out.push(std.f32.tanh(v)) }
+                vals[outs[0]] = .Some(Tensor.from_f32(x.shape.clone(), move out))
+            }
+            .LayerNorm { axis, eps } => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let sc = get_slot(vals.view_of(), consts, ins[1])?
+                let b = get_opt_slot(vals.view_of(), consts, ins, 2u64)
+                vals[outs[0]] = .Some(exec_layernorm(x, sc, b, axis, eps)?)
+            }
+            .Softmax { axis } => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                vals[outs[0]] = .Some(exec_softmax(x, axis)?)
+            }
+            .ReduceMean { axes, keepdims } => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let ax_vec = match get_opt_slot(vals.view_of(), consts, ins, 1u64) {
+                    .Some(t) => t.i64s.clone(),
+                    .None => axes.clone(),
+                }
+                vals[outs[0]] = .Some(exec_reduce(x, ax_vec.view_of(), keepdims, true)?)
+            }
+            .ReduceSum { axes, keepdims } => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let ax_vec = match get_opt_slot(vals.view_of(), consts, ins, 1u64) {
+                    .Some(t) => t.i64s.clone(),
+                    .None => axes.clone(),
+                }
+                vals[outs[0]] = .Some(exec_reduce(x, ax_vec.view_of(), keepdims, false)?)
+            }
+        }
+    }
+
+    let results: Vec<Tensor> = Vec.with_capacity(graph.output_slots.len())
+    for sid in graph.output_slots {
+        let t = get_slot(vals.view_of(), consts, sid)?
+        results.push(clone_tensor(t))
+    }
+    results
+}
+
+/// Runs `graph` using the built-in cache-blocked `FastBlas` provider.
+pub fn CompiledGraph.run_fast(
+    graph: CompiledGraph,
+    named_inputs: [(str, Tensor)],
+) -> Vec<Tensor> fails { Error } {
+    provide { FastBlas } {
+        graph.run(named_inputs)?
+    }
+}

@@ -1,0 +1,10 @@
+/// Error types for pure-Blood ONNX protobuf decoding, compilation, and inference.
+namespace onnx
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    DecodeFailed { message: str }
+    CompileFailed { message: str }
+    InferenceFailed { message: str }
+    InvalidInput { message: str }
+}

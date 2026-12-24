@@ -1,0 +1,12 @@
+/// `onnx`: pure-Blood ONNX protobuf (`ModelProto`) decoder, static-slot graph compiler,
+/// and `pkg/blas`-backed inference engine with cache-blocked `FastBlas` micro-kernels.
+/// Zero `unsafe`, zero FFI, `caps: []`.
+Package {
+    name: "onnx"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "proto", source: .Blood, caps: [] }
+        Dep { name: "blas", source: .Blood, caps: [] }
+    ]
+}

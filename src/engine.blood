@@ -25,11 +25,10 @@ priv fn get_opt_slot(vals: [Option<Tensor>], consts: [Option<Tensor>], inputs: [
     .None
 }
 
-/// Runs `graph` with `named_inputs`, returning the graph's output tensors in order.
-pub fn CompiledGraph.run(
+priv fn CompiledGraph.run_core(
     graph: CompiledGraph,
     named_inputs: [(str, Tensor)],
-) -> Vec<Tensor> needs { blas.Blas } fails { Error } {
+) -> Vec<Tensor> needs { blas.Blas, IntGemm } fails { Error } {
     let vals: Vec<Option<Tensor>> = Vec.with_capacity(graph.num_slots)
     for _ in 0u64..graph.num_slots {
         vals.push(.None)
@@ -68,19 +67,64 @@ pub fn CompiledGraph.run(
                 }
                 vals[outs[0]] = .Some(move res)
             }
+            .Identity => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                vals[outs[0]] = .Some(clone_tensor(x))
+            }
             .Cast { to } => {
                 let x = get_slot(vals.view_of(), consts, ins[0])?
                 let res: Tensor = if to == DTYPE_FLOAT {
-                    if !x.is_int {
+                    if !x.is_int && !x.is_bytes() {
                         clone_tensor(x)
+                    } else if x.dtype == DTYPE_UINT8 {
+                        let out: Vec<f32> = Vec.with_capacity(x.u8s.len())
+                        for v in x.u8s { out.push(v.to_f32()) }
+                        Tensor.from_f32(x.shape.clone(), move out)
+                    } else if x.dtype == DTYPE_INT8 {
+                        let out: Vec<f32> = Vec.with_capacity(x.u8s.len())
+                        for v in x.u8s { out.push(v.to_i8().to_f32()) }
+                        Tensor.from_f32(x.shape.clone(), move out)
                     } else {
                         let out: Vec<f32> = Vec.with_capacity(x.i64s.len())
                         for v in x.i64s { out.push(v.to_f32()) }
                         Tensor.from_f32(x.shape.clone(), move out)
                     }
+                } else if to == DTYPE_BOOL {
+                    let out: Vec<i64> = []
+                    if x.is_bytes() {
+                        out = Vec.with_capacity(x.u8s.len())
+                        for v in x.u8s { out.push(if v != 0u8 { 1i64 } else { 0i64 }) }
+                    } else if x.is_int {
+                        out = Vec.with_capacity(x.i64s.len())
+                        for v in x.i64s { out.push(if v != 0i64 { 1i64 } else { 0i64 }) }
+                    } else {
+                        out = Vec.with_capacity(x.f32s.len())
+                        for v in x.f32s { out.push(if v != 0.0f32 { 1i64 } else { 0i64 }) }
+                    }
+                    Tensor { shape: x.shape.clone(), is_int: true, dtype: DTYPE_BOOL, f32s: [], i64s: move out, u8s: [] }
+                } else if to == DTYPE_UINT8 || to == DTYPE_INT8 {
+                    let out: Vec<u8> = []
+                    if x.is_bytes() {
+                        out = x.u8s.clone()
+                    } else if x.is_int {
+                        out = Vec.with_capacity(x.i64s.len())
+                        for v in x.i64s { out.push((v & 0xFFi64).to_u8()) }
+                    } else {
+                        out = Vec.with_capacity(x.f32s.len())
+                        for v in x.f32s { out.push((v.to_i64() & 0xFFi64).to_u8()) }
+                    }
+                    Tensor { shape: x.shape.clone(), is_int: false, dtype: to, f32s: [], i64s: [], u8s: move out }
                 } else {
                     if x.is_int {
                         clone_tensor(x)
+                    } else if x.dtype == DTYPE_UINT8 {
+                        let out: Vec<i64> = Vec.with_capacity(x.u8s.len())
+                        for v in x.u8s { out.push(v.to_i64()) }
+                        Tensor.from_i64(x.shape.clone(), move out)
+                    } else if x.dtype == DTYPE_INT8 {
+                        let out: Vec<i64> = Vec.with_capacity(x.u8s.len())
+                        for v in x.u8s { out.push(v.to_i8().to_i64()) }
+                        Tensor.from_i64(x.shape.clone(), move out)
                     } else {
                         let out: Vec<i64> = Vec.with_capacity(x.f32s.len())
                         for v in x.f32s { out.push(v.to_i64()) }
@@ -109,12 +153,58 @@ pub fn CompiledGraph.run(
             .Equal => {
                 let a = get_slot(vals.view_of(), consts, ins[0])?
                 let b = get_slot(vals.view_of(), consts, ins[1])?
-                let eq = if a.is_int && b.is_int && !a.i64s.is_empty() && !b.i64s.is_empty() {
-                    if a.i64s[0] == b.i64s[0] { 1i64 } else { 0i64 }
-                } else {
-                    0i64
-                }
-                vals[outs[0]] = .Some(Tensor.from_i64([], [eq]))
+                vals[outs[0]] = .Some(exec_compare(0u8, a, b)?)
+            }
+            .Less => {
+                let a = get_slot(vals.view_of(), consts, ins[0])?
+                let b = get_slot(vals.view_of(), consts, ins[1])?
+                vals[outs[0]] = .Some(exec_compare(1u8, a, b)?)
+            }
+            .LessOrEqual => {
+                let a = get_slot(vals.view_of(), consts, ins[0])?
+                let b = get_slot(vals.view_of(), consts, ins[1])?
+                vals[outs[0]] = .Some(exec_compare(2u8, a, b)?)
+            }
+            .Greater => {
+                let a = get_slot(vals.view_of(), consts, ins[0])?
+                let b = get_slot(vals.view_of(), consts, ins[1])?
+                vals[outs[0]] = .Some(exec_compare(3u8, a, b)?)
+            }
+            .GreaterOrEqual => {
+                let a = get_slot(vals.view_of(), consts, ins[0])?
+                let b = get_slot(vals.view_of(), consts, ins[1])?
+                vals[outs[0]] = .Some(exec_compare(4u8, a, b)?)
+            }
+            .And => {
+                let a = get_slot(vals.view_of(), consts, ins[0])?
+                let b = get_slot(vals.view_of(), consts, ins[1])?
+                vals[outs[0]] = .Some(exec_and(a, b)?)
+            }
+            .Not => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                vals[outs[0]] = .Some(exec_not(x))
+            }
+            .Where => {
+                let cond = get_slot(vals.view_of(), consts, ins[0])?
+                let x = get_slot(vals.view_of(), consts, ins[1])?
+                let y = get_slot(vals.view_of(), consts, ins[2])?
+                vals[outs[0]] = .Some(exec_where(cond, x, y)?)
+            }
+            .Range => {
+                let s = get_slot(vals.view_of(), consts, ins[0])?
+                let lim = get_slot(vals.view_of(), consts, ins[1])?
+                let d = get_slot(vals.view_of(), consts, ins[2])?
+                vals[outs[0]] = .Some(exec_range(s, lim, d)?)
+            }
+            .Expand => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let sh = get_slot(vals.view_of(), consts, ins[1])?
+                vals[outs[0]] = .Some(exec_expand(x, sh)?)
+            }
+            .Tile => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let rep = get_slot(vals.view_of(), consts, ins[1])?
+                vals[outs[0]] = .Some(exec_tile(x, rep)?)
             }
             .Reshape { allowzero } => {
                 let x = get_slot(vals.view_of(), consts, ins[0])?
@@ -156,26 +246,39 @@ pub fn CompiledGraph.run(
                 let idx = get_slot(vals.view_of(), consts, ins[1])?
                 vals[outs[0]] = .Some(exec_gather(d, idx, axis)?)
             }
-            .Unsqueeze => {
+            .Unsqueeze { axes } => {
                 let x = get_slot(vals.view_of(), consts, ins[0])?
-                let ax = get_slot(vals.view_of(), consts, ins[1])?
-                vals[outs[0]] = .Some(exec_unsqueeze(x, ax)?)
+                let res = match get_opt_slot(vals.view_of(), consts, ins, 1u64) {
+                    .Some(ax) => exec_unsqueeze(x, ax.i64s.view_of())?,
+                    .None => exec_unsqueeze(x, axes.view_of())?,
+                }
+                vals[outs[0]] = .Some(move res)
             }
-            .Squeeze => {
+            .Squeeze { axes } => {
                 let x = get_slot(vals.view_of(), consts, ins[0])?
-                let ax = get_opt_slot(vals.view_of(), consts, ins, 1u64)
-                vals[outs[0]] = .Some(exec_squeeze(x, ax)?)
+                let res = match get_opt_slot(vals.view_of(), consts, ins, 1u64) {
+                    .Some(ax) => exec_squeeze(x, ax.i64s.view_of(), true)?,
+                    .None => exec_squeeze(x, axes.view_of(), !axes.is_empty())?,
+                }
+                vals[outs[0]] = .Some(move res)
             }
-            .Pad { mode_reflect } => {
+            .Pad { mode } => {
                 let x = get_slot(vals.view_of(), consts, ins[0])?
                 let pads = get_slot(vals.view_of(), consts, ins[1])?
-                vals[outs[0]] = .Some(exec_pad(x, pads, mode_reflect)?)
+                let cv = get_opt_slot(vals.view_of(), consts, ins, 2u64)
+                vals[outs[0]] = .Some(exec_pad(x, pads, cv, mode)?)
             }
-            .Conv1d { stride, pad_l, pad_r } => {
+            .Conv1d { stride, pad_l, pad_r, dilation, group } => {
                 let x = get_slot(vals.view_of(), consts, ins[0])?
                 let w = get_slot(vals.view_of(), consts, ins[1])?
                 let b = get_opt_slot(vals.view_of(), consts, ins, 2u64)
-                vals[outs[0]] = .Some(exec_conv1d(x, w, b, stride, pad_l, pad_r)?)
+                vals[outs[0]] = .Some(exec_conv1d(x, w, b, stride, pad_l, pad_r, dilation, group)?)
+            }
+            .ConvTranspose1d { stride, pad_l, pad_r, dilation, group, output_padding } => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let w = get_slot(vals.view_of(), consts, ins[1])?
+                let b = get_opt_slot(vals.view_of(), consts, ins, 2u64)
+                vals[outs[0]] = .Some(exec_conv_transpose_1d(x, w, b, stride, pad_l, pad_r, dilation, group, output_padding)?)
             }
             .MatMul => {
                 let a = get_slot(vals.view_of(), consts, ins[0])?
@@ -192,6 +295,12 @@ pub fn CompiledGraph.run(
                 let a = get_slot(vals.view_of(), consts, ins[0])?
                 let b = get_slot(vals.view_of(), consts, ins[1])?
                 let res = if a.is_int { exec_binary_i64(0u8, a, b)? } else { exec_binary_f32(0u8, a, b)? }
+                vals[outs[0]] = .Some(move res)
+            }
+            .Sub => {
+                let a = get_slot(vals.view_of(), consts, ins[0])?
+                let b = get_slot(vals.view_of(), consts, ins[1])?
+                let res = if a.is_int { exec_binary_i64(4u8, a, b)? } else { exec_binary_f32(4u8, a, b)? }
                 vals[outs[0]] = .Some(move res)
             }
             .Mul => {
@@ -211,10 +320,46 @@ pub fn CompiledGraph.run(
                 let b = get_slot(vals.view_of(), consts, ins[1])?
                 vals[outs[0]] = .Some(exec_binary_f32(3u8, a, b)?)
             }
+            .Neg => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                if x.is_int {
+                    let out: Vec<i64> = Vec.with_capacity(x.i64s.len())
+                    for v in x.i64s { out.push(-v) }
+                    vals[outs[0]] = .Some(Tensor.from_i64(x.shape.clone(), move out))
+                } else {
+                    let out: Vec<f32> = Vec.with_capacity(x.f32s.len())
+                    for v in x.f32s { out.push(-v) }
+                    vals[outs[0]] = .Some(Tensor.from_f32(x.shape.clone(), move out))
+                }
+            }
             .Sqrt => {
                 let x = get_slot(vals.view_of(), consts, ins[0])?
                 let out: Vec<f32> = Vec.with_capacity(x.f32s.len())
                 for v in x.f32s { out.push(std.f32.sqrt(v)) }
+                vals[outs[0]] = .Some(Tensor.from_f32(x.shape.clone(), move out))
+            }
+            .Reciprocal => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let out: Vec<f32> = Vec.with_capacity(x.f32s.len())
+                for v in x.f32s { out.push(1.0f32 / v) }
+                vals[outs[0]] = .Some(Tensor.from_f32(x.shape.clone(), move out))
+            }
+            .Sin => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let out: Vec<f32> = Vec.with_capacity(x.f32s.len())
+                for v in x.f32s { out.push(std.f32.sin(v)) }
+                vals[outs[0]] = .Some(Tensor.from_f32(x.shape.clone(), move out))
+            }
+            .Cos => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let out: Vec<f32> = Vec.with_capacity(x.f32s.len())
+                for v in x.f32s { out.push(std.f32.cos(v)) }
+                vals[outs[0]] = .Some(Tensor.from_f32(x.shape.clone(), move out))
+            }
+            .Exp => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let out: Vec<f32> = Vec.with_capacity(x.f32s.len())
+                for v in x.f32s { out.push(std.f32.exp(v)) }
                 vals[outs[0]] = .Some(Tensor.from_f32(x.shape.clone(), move out))
             }
             .Erf => {
@@ -227,6 +372,14 @@ pub fn CompiledGraph.run(
                 let x = get_slot(vals.view_of(), consts, ins[0])?
                 let out: Vec<f32> = Vec.with_capacity(x.f32s.len())
                 for v in x.f32s { out.push(if v > 0.0f32 { v } else { 0.0f32 }) }
+                vals[outs[0]] = .Some(Tensor.from_f32(x.shape.clone(), move out))
+            }
+            .Elu { alpha } => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let out: Vec<f32> = Vec.with_capacity(x.f32s.len())
+                for v in x.f32s {
+                    out.push(if v >= 0.0f32 { v } else { alpha * (std.f32.exp(v) - 1.0f32) })
+                }
                 vals[outs[0]] = .Some(Tensor.from_f32(x.shape.clone(), move out))
             }
             .Sigmoid => {
@@ -267,6 +420,49 @@ pub fn CompiledGraph.run(
                 }
                 vals[outs[0]] = .Some(exec_reduce(x, ax_vec.view_of(), keepdims, false)?)
             }
+            .DynamicQuantizeLinear => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let (yq, ysc, yzp) = exec_dynamic_quantize_linear(x)
+                vals[outs[0]] = .Some(move yq)
+                if outs.len() > 1u64 && outs[1] != std.u64.MAX { vals[outs[1]] = .Some(move ysc) }
+                if outs.len() > 2u64 && outs[2] != std.u64.MAX { vals[outs[2]] = .Some(move yzp) }
+            }
+            .DequantizeLinear { axis } => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let sc = get_slot(vals.view_of(), consts, ins[1])?
+                let zp = get_opt_slot(vals.view_of(), consts, ins, 2u64)
+                vals[outs[0]] = .Some(exec_dequantize_linear(x, sc, zp, axis)?)
+            }
+            .MatMulInteger => {
+                let a = get_slot(vals.view_of(), consts, ins[0])?
+                let b = get_slot(vals.view_of(), consts, ins[1])?
+                let azp = get_opt_slot(vals.view_of(), consts, ins, 2u64)
+                let bzp = get_opt_slot(vals.view_of(), consts, ins, 3u64)
+                vals[outs[0]] = .Some(exec_matmul_integer(a, b, azp, bzp)?)
+            }
+            .ConvInteger { strides, pads, dilations, group } => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let w = get_slot(vals.view_of(), consts, ins[1])?
+                let xzp = get_opt_slot(vals.view_of(), consts, ins, 2u64)
+                let wzp = get_opt_slot(vals.view_of(), consts, ins, 3u64)
+                vals[outs[0]] = .Some(exec_conv_integer(x, w, xzp, wzp, strides.view_of(), pads.view_of(), dilations.view_of(), group)?)
+            }
+            .DynamicQuantizeLSTM { hidden_size } => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let w = get_slot(vals.view_of(), consts, ins[1])?
+                let r = get_slot(vals.view_of(), consts, ins[2])?
+                let b = get_opt_slot(vals.view_of(), consts, ins, 3u64)
+                let h0 = get_opt_slot(vals.view_of(), consts, ins, 5u64)
+                let c0 = get_opt_slot(vals.view_of(), consts, ins, 6u64)
+                let w_sc = get_slot(vals.view_of(), consts, ins[8])?
+                let w_zp = get_opt_slot(vals.view_of(), consts, ins, 9u64)
+                let r_sc = get_slot(vals.view_of(), consts, ins[10])?
+                let r_zp = get_opt_slot(vals.view_of(), consts, ins, 11u64)
+                let (y, yh, yc) = exec_dynamic_quantize_lstm(x, w, r, b, h0, c0, w_sc, w_zp, r_sc, r_zp, hidden_size)?
+                if outs.len() > 0u64 && outs[0] != std.u64.MAX { vals[outs[0]] = .Some(move y) }
+                if outs.len() > 1u64 && outs[1] != std.u64.MAX { vals[outs[1]] = .Some(move yh) }
+                if outs.len() > 2u64 && outs[2] != std.u64.MAX { vals[outs[2]] = .Some(move yc) }
+            }
         }
     }
 
@@ -278,12 +474,32 @@ pub fn CompiledGraph.run(
     results
 }
 
-/// Runs `graph` using the built-in cache-blocked `FastBlas` provider.
+/// Runs `graph` with `named_inputs`, returning the graph's output tensors in order.
+pub fn CompiledGraph.run(
+    graph: CompiledGraph,
+    named_inputs: [(str, Tensor)],
+) -> Vec<Tensor> needs { blas.Blas } fails { Error } {
+    provide { SeqIntGemm } {
+        graph.run_core(named_inputs)?
+    }
+}
+
+/// Runs `graph` using the built-in cache-blocked `FastBlas` provider (single-threaded, zero caps).
 pub fn CompiledGraph.run_fast(
     graph: CompiledGraph,
     named_inputs: [(str, Tensor)],
 ) -> Vec<Tensor> fails { Error } {
-    provide { FastBlas } {
-        graph.run(named_inputs)?
+    provide { FastBlas, SeqIntGemm } {
+        graph.run_core(named_inputs)?
+    }
+}
+
+/// Runs `graph` using `FastBlas` and the caller's `std.tasks.Tasks` pool (multi-threaded).
+pub fn CompiledGraph.run_parallel(
+    graph: CompiledGraph,
+    named_inputs: [(str, Tensor)],
+) -> Vec<Tensor> needs { std.tasks.Tasks } fails { Error } {
+    provide { FastBlas, ParIntGemm } {
+        graph.run_core(named_inputs)?
     }
 }

@@ -1,0 +1,870 @@
+/// Pure-Blood ONNX quantized integer kernels: DynamicQuantizeLinear, DequantizeLinear,
+/// MatMulInteger (L1-tiled 8-K-unrolled), ConvInteger (1D/2D + depthwise + pointwise),
+/// and DynamicQuantizeLSTM.
+namespace onnx
+
+/// IEEE-754 round-to-nearest-even for `f32` (matches ONNX DynamicQuantizeLinear spec).
+priv fn round_ties_even_f32(v: f32) -> f32 {
+    let fl = std.f32.floor(v)
+    let diff = v - fl
+    if diff < 0.5f32 {
+        return fl
+    }
+    if diff > 0.5f32 {
+        return fl + 1.0f32
+    }
+    // Exactly .5 -> round to even integer
+    let half = fl * 0.5f32
+    if std.f32.floor(half) == half { fl } else { fl + 1.0f32 }
+}
+
+priv fn clamp_u8_f32(v: f32) -> u8 {
+    if v <= 0.0f32 { return 0u8 }
+    if v >= 255.0f32 { return 255u8 }
+    v.to_u8()
+}
+
+priv fn read_byte_as_i32(t: Tensor, idx: u64) -> i32 {
+    if t.dtype == DTYPE_INT8 {
+        t.u8s[idx].to_i8().to_i32()
+    } else if t.dtype == DTYPE_UINT8 {
+        t.u8s[idx].to_i32()
+    } else if t.is_int {
+        t.i64s[idx].to_i32()
+    } else {
+        t.f32s[idx].to_i32()
+    }
+}
+
+priv fn exec_dynamic_quantize_linear(x: Tensor) -> (Tensor, Tensor, Tensor) {
+    let n = x.f32s.len()
+    let mn: f32 = 0.0f32
+    let mx: f32 = 0.0f32
+    for i in 0u64..n {
+        let v = x.f32s[i]
+        if v < mn { mn = v }
+        if v > mx { mx = v }
+    }
+    let scale = (mx - mn) / 255.0f32
+    if scale == 0.0f32 {
+        let out: Vec<u8> = Vec.with_capacity(n)
+        for _ in 0u64..n { out.push(0u8) }
+        return (
+            Tensor.from_u8(x.shape.clone(), move out),
+            Tensor.from_f32([], [1.0f32]),
+            Tensor.from_u8([], [0u8]),
+        )
+    }
+    let inv_scale = 1.0f32 / scale
+    let zp_f = round_ties_even_f32((-mn) * inv_scale)
+    let zp_u8 = clamp_u8_f32(zp_f)
+    let zp_clamped = zp_u8.to_f32()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let q = round_ties_even_f32(x.f32s[i] * inv_scale) + zp_clamped
+        out.push(clamp_u8_f32(q))
+    }
+    (
+        Tensor.from_u8(x.shape.clone(), move out),
+        Tensor.from_f32([], [scale]),
+        Tensor.from_u8([], [zp_u8]),
+    )
+}
+
+priv fn exec_dequantize_linear(
+    x: Tensor,
+    scale: Tensor,
+    zp_opt: Option<view Tensor>,
+    axis_i64: i64,
+) -> Tensor fails { Error } {
+    let total = x.numel()
+    if total == 0u64 {
+        return Tensor.from_f32(x.shape.clone(), [])
+    }
+    let out: Vec<f32> = Vec.with_capacity(total)
+    if scale.f32s.len() == 1u64 {
+        let sc = scale.f32s[0]
+        let zp: i32 = match zp_opt {
+            .Some(zt) => read_byte_as_i32(zt, 0u64),
+            .None => 0i32,
+        }
+        if x.dtype == DTYPE_UINT8 {
+            for i in 0u64..total {
+                out.push((x.u8s[i].to_i32() - zp).to_f32() * sc)
+            }
+        } else if x.dtype == DTYPE_INT8 {
+            for i in 0u64..total {
+                out.push((x.u8s[i].to_i8().to_i32() - zp).to_f32() * sc)
+            }
+        } else {
+            for i in 0u64..total {
+                out.push((x.i64s[i].to_i32() - zp).to_f32() * sc)
+            }
+        }
+        return Tensor.from_f32(x.shape.clone(), move out)
+    }
+
+    // Per-axis dequantization
+    let rank = x.shape.len()
+    let ax = norm_axis(axis_i64, rank)?
+    let dim = x.shape[ax]
+    let inner: u64 = 1u64
+    for d in (ax + 1u64)..rank { inner *= x.shape[d] }
+    for i in 0u64..total {
+        let c = (i / inner) % dim
+        let sc = scale.f32s[c]
+        let zp: i32 = match zp_opt {
+            .Some(zt) => read_byte_as_i32(zt, c),
+            .None => 0i32,
+        }
+        let v = read_byte_as_i32(x, i)
+        out.push((v - zp).to_f32() * sc)
+    }
+    Tensor.from_f32(x.shape.clone(), move out)
+}
+
+// ---- High-throughput L1-tiled i32 GEMM micro-kernels ------------------------
+
+priv fn mac_i32_row_i8(mut dst: [i32], src: [u8], a0: i32) {
+    let n = if dst.len() < src.len() { dst.len() } else { src.len() }
+    for j in 0u64..n {
+        dst[j] = dst[j].wrapping_add(a0.wrapping_mul(src[j].to_i8().to_i32()))
+    }
+}
+
+priv fn mac_i32_row8_i8(
+    mut dst: [i32],
+    b0: [u8], a0: i32,
+    b1: [u8], a1: i32,
+    b2: [u8], a2: i32,
+    b3: [u8], a3: i32,
+    b4: [u8], a4: i32,
+    b5: [u8], a5: i32,
+    b6: [u8], a6: i32,
+    b7: [u8], a7: i32,
+) {
+    let n = dst.len()
+    if b0.len() < n { n = b0.len() }
+    if b1.len() < n { n = b1.len() }
+    if b2.len() < n { n = b2.len() }
+    if b3.len() < n { n = b3.len() }
+    if b4.len() < n { n = b4.len() }
+    if b5.len() < n { n = b5.len() }
+    if b6.len() < n { n = b6.len() }
+    if b7.len() < n { n = b7.len() }
+    for j in 0u64..n {
+        let acc = dst[j].wrapping_add(a0.wrapping_mul(b0[j].to_i8().to_i32()))
+        acc = acc.wrapping_add(a1.wrapping_mul(b1[j].to_i8().to_i32()))
+        acc = acc.wrapping_add(a2.wrapping_mul(b2[j].to_i8().to_i32()))
+        acc = acc.wrapping_add(a3.wrapping_mul(b3[j].to_i8().to_i32()))
+        acc = acc.wrapping_add(a4.wrapping_mul(b4[j].to_i8().to_i32()))
+        acc = acc.wrapping_add(a5.wrapping_mul(b5[j].to_i8().to_i32()))
+        acc = acc.wrapping_add(a6.wrapping_mul(b6[j].to_i8().to_i32()))
+        dst[j] = acc.wrapping_add(a7.wrapping_mul(b7[j].to_i8().to_i32()))
+    }
+}
+
+priv fn mac_i32_row_u8(mut dst: [i32], src: [u8], a0: i32) {
+    let n = if dst.len() < src.len() { dst.len() } else { src.len() }
+    for j in 0u64..n {
+        dst[j] = dst[j].wrapping_add(a0.wrapping_mul(src[j].to_i32()))
+    }
+}
+
+priv fn mac_i32_row_i32(mut dst: [i32], src: [i32], a0: i32) {
+    let n = if dst.len() < src.len() { dst.len() } else { src.len() }
+    for j in 0u64..n {
+        dst[j] = dst[j].wrapping_add(a0.wrapping_mul(src[j]))
+    }
+}
+
+priv fn mac_i32_row8_i32(
+    mut dst: [i32],
+    b0: [i32], a0: i32,
+    b1: [i32], a1: i32,
+    b2: [i32], a2: i32,
+    b3: [i32], a3: i32,
+    b4: [i32], a4: i32,
+    b5: [i32], a5: i32,
+    b6: [i32], a6: i32,
+    b7: [i32], a7: i32,
+) {
+    let n = dst.len()
+    if b0.len() < n { n = b0.len() }
+    if b1.len() < n { n = b1.len() }
+    if b2.len() < n { n = b2.len() }
+    if b3.len() < n { n = b3.len() }
+    if b4.len() < n { n = b4.len() }
+    if b5.len() < n { n = b5.len() }
+    if b6.len() < n { n = b6.len() }
+    if b7.len() < n { n = b7.len() }
+    for j in 0u64..n {
+        let acc = dst[j].wrapping_add(a0.wrapping_mul(b0[j]))
+        acc = acc.wrapping_add(a1.wrapping_mul(b1[j]))
+        acc = acc.wrapping_add(a2.wrapping_mul(b2[j]))
+        acc = acc.wrapping_add(a3.wrapping_mul(b3[j]))
+        acc = acc.wrapping_add(a4.wrapping_mul(b4[j]))
+        acc = acc.wrapping_add(a5.wrapping_mul(b5[j]))
+        acc = acc.wrapping_add(a6.wrapping_mul(b6[j]))
+        dst[j] = acc.wrapping_add(a7.wrapping_mul(b7[j]))
+    }
+}
+
+priv fn i32_gemm_byte_rhs_slice(
+    row_start: u64,
+    rows: u64,
+    n: u64,
+    k: u64,
+    a: [i32],
+    b: [u8],
+    b_signed: bool,
+    mut c: [i32],
+) {
+    let tile_k: u64 = 64u64
+    let tile_n: u64 = 128u64
+    let p0: u64 = 0u64
+    while p0 < k {
+        let p_end = if p0 + tile_k < k { p0 + tile_k } else { k }
+        let j0: u64 = 0u64
+        while j0 < n {
+            let j_end = if j0 + tile_n < n { j0 + tile_n } else { n }
+            let len_j = j_end - j0
+            for li in 0u64..rows {
+                let a_row = (row_start + li) * k
+                let c_s = li * n + j0
+                let c_e = li * n + j_end
+                let p = p0
+                if b_signed {
+                    while p + 8u64 <= p_end {
+                        mac_i32_row8_i8(
+                            mut c[c_s..c_e],
+                            b[(p * n + j0)..(p * n + j0 + len_j)], a[a_row + p],
+                            b[((p + 1u64) * n + j0)..((p + 1u64) * n + j0 + len_j)], a[a_row + p + 1u64],
+                            b[((p + 2u64) * n + j0)..((p + 2u64) * n + j0 + len_j)], a[a_row + p + 2u64],
+                            b[((p + 3u64) * n + j0)..((p + 3u64) * n + j0 + len_j)], a[a_row + p + 3u64],
+                            b[((p + 4u64) * n + j0)..((p + 4u64) * n + j0 + len_j)], a[a_row + p + 4u64],
+                            b[((p + 5u64) * n + j0)..((p + 5u64) * n + j0 + len_j)], a[a_row + p + 5u64],
+                            b[((p + 6u64) * n + j0)..((p + 6u64) * n + j0 + len_j)], a[a_row + p + 6u64],
+                            b[((p + 7u64) * n + j0)..((p + 7u64) * n + j0 + len_j)], a[a_row + p + 7u64],
+                        )
+                        p += 8u64
+                    }
+                    while p < p_end {
+                        mac_i32_row_i8(mut c[c_s..c_e], b[(p * n + j0)..(p * n + j0 + len_j)], a[a_row + p])
+                        p += 1u64
+                    }
+                } else {
+                    while p < p_end {
+                        mac_i32_row_u8(mut c[c_s..c_e], b[(p * n + j0)..(p * n + j0 + len_j)], a[a_row + p])
+                        p += 1u64
+                    }
+                }
+            }
+            j0 = j_end
+        }
+        p0 = p_end
+    }
+}
+
+priv fn i32_gemm_i8_lhs_slice(
+    row_start: u64,
+    rows: u64,
+    n: u64,
+    k: u64,
+    w: [u8],
+    w_signed: bool,
+    wzp: i32,
+    col: [i32],
+    mut c: [i32],
+) {
+    let tile_k: u64 = 64u64
+    let tile_n: u64 = 128u64
+    let p0: u64 = 0u64
+    while p0 < k {
+        let p_end = if p0 + tile_k < k { p0 + tile_k } else { k }
+        let j0: u64 = 0u64
+        while j0 < n {
+            let j_end = if j0 + tile_n < n { j0 + tile_n } else { n }
+            let len_j = j_end - j0
+            for li in 0u64..rows {
+                let w_row = (row_start + li) * k
+                let c_s = li * n + j0
+                let c_e = li * n + j_end
+                let p = p0
+                if w_signed && wzp == 0i32 {
+                    while p + 8u64 <= p_end {
+                        mac_i32_row8_i32(
+                            mut c[c_s..c_e],
+                            col[(p * n + j0)..(p * n + j0 + len_j)], w[w_row + p].to_i8().to_i32(),
+                            col[((p + 1u64) * n + j0)..((p + 1u64) * n + j0 + len_j)], w[w_row + p + 1u64].to_i8().to_i32(),
+                            col[((p + 2u64) * n + j0)..((p + 2u64) * n + j0 + len_j)], w[w_row + p + 2u64].to_i8().to_i32(),
+                            col[((p + 3u64) * n + j0)..((p + 3u64) * n + j0 + len_j)], w[w_row + p + 3u64].to_i8().to_i32(),
+                            col[((p + 4u64) * n + j0)..((p + 4u64) * n + j0 + len_j)], w[w_row + p + 4u64].to_i8().to_i32(),
+                            col[((p + 5u64) * n + j0)..((p + 5u64) * n + j0 + len_j)], w[w_row + p + 5u64].to_i8().to_i32(),
+                            col[((p + 6u64) * n + j0)..((p + 6u64) * n + j0 + len_j)], w[w_row + p + 6u64].to_i8().to_i32(),
+                            col[((p + 7u64) * n + j0)..((p + 7u64) * n + j0 + len_j)], w[w_row + p + 7u64].to_i8().to_i32(),
+                        )
+                        p += 8u64
+                    }
+                    while p < p_end {
+                        mac_i32_row_i32(mut c[c_s..c_e], col[(p * n + j0)..(p * n + j0 + len_j)], w[w_row + p].to_i8().to_i32())
+                        p += 1u64
+                    }
+                } else {
+                    while p < p_end {
+                        let wv = (if w_signed { w[w_row + p].to_i8().to_i32() } else { w[w_row + p].to_i32() }) - wzp
+                        mac_i32_row_i32(mut c[c_s..c_e], col[(p * n + j0)..(p * n + j0 + len_j)], wv)
+                        p += 1u64
+                    }
+                }
+            }
+            j0 = j_end
+        }
+        p0 = p_end
+    }
+}
+
+priv service IntGemm {
+    fn byte_rhs(m: u64, n: u64, k: u64, a: [i32], b: [u8], b_signed: bool, mut c: [i32])
+    fn i8_lhs(m: u64, n: u64, k: u64, w: [u8], w_signed: bool, wzp: i32, col: [i32], mut c: [i32])
+}
+
+priv layer SeqIntGemm: IntGemm {
+    fn byte_rhs(m: u64, n: u64, k: u64, a: [i32], b: [u8], b_signed: bool, mut c: [i32]) {
+        i32_gemm_byte_rhs_slice(0u64, m, n, k, a, b, b_signed, mut c)
+    }
+    fn i8_lhs(m: u64, n: u64, k: u64, w: [u8], w_signed: bool, wzp: i32, col: [i32], mut c: [i32]) {
+        i32_gemm_i8_lhs_slice(0u64, m, n, k, w, w_signed, wzp, col, mut c)
+    }
+}
+
+priv layer ParIntGemm: IntGemm needs { std.tasks.Tasks } {
+    fn byte_rhs(m: u64, n: u64, k: u64, a: [i32], b: [u8], b_signed: bool, mut c: [i32]) {
+        let w = std.tasks.Tasks.width()
+        if w > 1u64 && m >= 4u64 && m * n * k >= 2_000_000u64 {
+            let chunk_rows = (m + w - 1u64) / w
+            let chunk_elems = chunk_rows * n
+            std.tasks.par_for_chunks_mut(mut c, chunk_elems) { ci, mut c_chunk =>
+                let r_start = ci * chunk_rows
+                let r_here = c_chunk.len() / n
+                i32_gemm_byte_rhs_slice(r_start, r_here, n, k, a, b, b_signed, mut c_chunk)
+            }
+            return
+        }
+        i32_gemm_byte_rhs_slice(0u64, m, n, k, a, b, b_signed, mut c)
+    }
+    fn i8_lhs(m: u64, n: u64, k: u64, w: [u8], w_signed: bool, wzp: i32, col: [i32], mut c: [i32]) {
+        let workers = std.tasks.Tasks.width()
+        if workers > 1u64 && m >= 16u64 && m * n * k >= 2_000_000u64 {
+            let chunk_rows = (m + workers - 1u64) / workers
+            let chunk_elems = chunk_rows * n
+            std.tasks.par_for_chunks_mut(mut c, chunk_elems) { ci, mut c_chunk =>
+                let r_start = ci * chunk_rows
+                let r_here = c_chunk.len() / n
+                i32_gemm_i8_lhs_slice(r_start, r_here, n, k, w, w_signed, wzp, col, mut c_chunk)
+            }
+            return
+        }
+        i32_gemm_i8_lhs_slice(0u64, m, n, k, w, w_signed, wzp, col, mut c)
+    }
+}
+
+priv fn i32_gemm_byte_rhs(
+    m: u64,
+    n: u64,
+    k: u64,
+    a: [i32],
+    b: [u8],
+    b_signed: bool,
+    mut c: [i32],
+) needs { IntGemm } {
+    IntGemm.byte_rhs(m, n, k, a, b, b_signed, mut c)
+}
+
+priv fn i32_gemm_i8_lhs(
+    m: u64,
+    n: u64,
+    k: u64,
+    w: [u8],
+    w_signed: bool,
+    wzp: i32,
+    col: [i32],
+    mut c: [i32],
+) needs { IntGemm } {
+    IntGemm.i8_lhs(m, n, k, w, w_signed, wzp, col, mut c)
+}
+
+priv fn exec_matmul_integer(
+    a: Tensor,
+    b: Tensor,
+    azp_opt: Option<view Tensor>,
+    bzp_opt: Option<view Tensor>,
+) -> Tensor needs { IntGemm } fails { Error } {
+    let ra = a.shape.len()
+    let rb = b.shape.len()
+    if ra < 2u64 || rb < 2u64 {
+        fail Error.InferenceFailed { message: "MatMulInteger requires rank >= 2 inputs" }
+    }
+    let m = a.shape[ra - 2u64]
+    let k = a.shape[ra - 1u64]
+    let k2 = b.shape[rb - 2u64]
+    let n = b.shape[rb - 1u64]
+    if k != k2 {
+        fail Error.InferenceFailed { message: "MatMulInteger inner dim mismatch ${k} vs ${k2}" }
+    }
+
+    let azp_scalar: i32 = match azp_opt {
+        .Some(t) => if t.numel() == 1u64 { read_byte_as_i32(t, 0u64) } else { 0i32 },
+        .None => 0i32,
+    }
+    let azp_per_row = match azp_opt {
+        .Some(t) => t.numel() > 1u64,
+        .None => false,
+    }
+    let bzp_scalar: i32 = match bzp_opt {
+        .Some(t) => if t.numel() == 1u64 { read_byte_as_i32(t, 0u64) } else { 0i32 },
+        .None => 0i32,
+    }
+    let bzp_per_col = match bzp_opt {
+        .Some(t) => t.numel() > 1u64,
+        .None => false,
+    }
+    let a_signed = a.dtype == DTYPE_INT8
+    let b_signed = b.dtype == DTYPE_INT8
+
+    // Fast path: 2D/3D/4D A @ 2D B -> fold all leading batch dims of A into M_total!
+    if rb == 2u64 {
+        let lead: u64 = 1u64
+        let out_shape: Vec<u64> = Vec.with_capacity(ra)
+        for i in 0u64..(ra - 2u64) {
+            lead *= a.shape[i]
+            out_shape.push(a.shape[i])
+        }
+        out_shape.push(m)
+        out_shape.push(n)
+        let m_total = lead * m
+        let total_c = m_total * n
+        if m_total == 0u64 || n == 0u64 || k == 0u64 {
+            let z: Vec<i64> = Vec.with_capacity(total_c)
+            for _ in 0u64..total_c { z.push(0i64) }
+            return Tensor.from_i64(move out_shape, move z)
+        }
+
+        // Pre-subtract a_zero_point into contiguous i32 buffer
+        let a_i32: Vec<i32> = Vec.with_capacity(m_total * k)
+        let row_sums: Vec<i32> = Vec.with_capacity(m_total)
+        let need_bzp = bzp_per_col || bzp_scalar != 0i32
+        for i in 0u64..m_total {
+            let zp_i = if azp_per_row {
+                match azp_opt {
+                    .Some(zt) => read_byte_as_i32(zt, i % zt.numel()),
+                    .None => 0i32,
+                }
+            } else { azp_scalar }
+            let base = i * k
+            let rsum: i32 = 0i32
+            if a_signed {
+                for p in 0u64..k {
+                    let v = a.u8s[base + p].to_i8().to_i32() - zp_i
+                    a_i32.push(v)
+                    rsum += v
+                }
+            } else {
+                for p in 0u64..k {
+                    let v = a.u8s[base + p].to_i32() - zp_i
+                    a_i32.push(v)
+                    rsum += v
+                }
+            }
+            row_sums.push(rsum)
+        }
+
+        let c_i32: Vec<i32> = Vec.with_capacity(total_c)
+        for _ in 0u64..total_c { c_i32.push(0i32) }
+        i32_gemm_byte_rhs(m_total, n, k, a_i32.view_of(), b.u8s.view_of(), b_signed, mut c_i32.slice_mut(0u64, total_c))
+
+        if need_bzp {
+            for i in 0u64..m_total {
+                let rs = row_sums[i]
+                let c_row = i * n
+                if bzp_per_col {
+                    match bzp_opt {
+                        .Some(zt) => {
+                            for j in 0u64..n {
+                                c_i32[c_row + j] -= rs * read_byte_as_i32(zt, j)
+                            }
+                        }
+                        .None => ()
+                    }
+                } else {
+                    let corr = rs * bzp_scalar
+                    for j in 0u64..n {
+                        c_i32[c_row + j] -= corr
+                    }
+                }
+            }
+        }
+
+        let out_i64: Vec<i64> = Vec.with_capacity(total_c)
+        for v in c_i32 { out_i64.push(v.to_i64()) }
+        return Tensor.from_i64(move out_shape, move out_i64)
+    }
+
+    fail Error.InferenceFailed { message: "batched rank>2 RHS MatMulInteger not yet implemented" }
+}
+
+priv fn exec_conv_integer(
+    x: Tensor,
+    w: Tensor,
+    xzp_opt: Option<view Tensor>,
+    wzp_opt: Option<view Tensor>,
+    strides: [u64],
+    pads: [u64],
+    dilations: [u64],
+    group: u64,
+) -> Tensor needs { IntGemm } fails { Error } {
+    let rank = x.shape.len()
+    if rank != w.shape.len() || (rank != 3u64 && rank != 4u64) {
+        fail Error.InferenceFailed { message: "ConvInteger expects 3D or 4D tensors, got rank ${rank}" }
+    }
+    let xzp: i32 = match xzp_opt {
+        .Some(t) => read_byte_as_i32(t, 0u64),
+        .None => 0i32,
+    }
+    let wzp: i32 = match wzp_opt {
+        .Some(t) => read_byte_as_i32(t, 0u64),
+        .None => 0i32,
+    }
+    let x_signed = x.dtype == DTYPE_INT8
+    let w_signed = w.dtype == DTYPE_INT8
+    let g = if group == 0u64 { 1u64 } else { group }
+    let batch = x.shape[0]
+    let c_in = x.shape[1]
+    let c_out = w.shape[0]
+    let kw_in = w.shape[1]
+    if c_in != kw_in * g {
+        fail Error.InferenceFailed { message: "ConvInteger channel mismatch ${c_in} vs ${kw_in}*${g}" }
+    }
+
+    // ---- 1D ConvInteger [N, C, L] ----
+    if rank == 3u64 {
+        let l_in = x.shape[2]
+        let k = w.shape[2]
+        let stride = if strides.is_empty() { 1u64 } else { strides[0] }
+        let pad_l = if pads.is_empty() { 0u64 } else { pads[0] }
+        let pad_r = if pads.len() >= 2u64 { pads[1] } else { pad_l }
+        let dil = if dilations.is_empty() { 1u64 } else { dilations[0] }
+        let eff_k = (k - 1u64) * dil + 1u64
+        let l_out: u64 = if l_in + pad_l + pad_r < eff_k { 0u64 } else { (l_in + pad_l + pad_r - eff_k) / stride + 1u64 }
+        let out_total = batch * c_out * l_out
+        if out_total == 0u64 {
+            return Tensor.from_i64([batch, c_out, l_out], [])
+        }
+        let out_i32: Vec<i32> = Vec.with_capacity(out_total)
+        for _ in 0u64..out_total { out_i32.push(0i32) }
+
+        if g == c_in && c_out == c_in && kw_in == 1u64 {
+            // 1D depthwise ConvInteger fast path
+            for n in 0u64..batch {
+                let x_b = n * c_in * l_in
+                let y_b = n * c_out * l_out
+                for c in 0u64..c_in {
+                    let x_ch = x_b + c * l_in
+                    let y_ch = y_b + c * l_out
+                    let w_ch = c * k
+                    for lo in 0u64..l_out {
+                        let acc: i32 = 0i32
+                        let base_p = lo * stride
+                        for ki in 0u64..k {
+                            let pos = base_p + ki * dil
+                            if pos >= pad_l && pos < pad_l + l_in {
+                                let xv = (if x_signed { x.u8s[x_ch + (pos - pad_l)].to_i8().to_i32() } else { x.u8s[x_ch + (pos - pad_l)].to_i32() }) - xzp
+                                let wv = (if w_signed { w.u8s[w_ch + ki].to_i8().to_i32() } else { w.u8s[w_ch + ki].to_i32() }) - wzp
+                                acc += xv * wv
+                            }
+                        }
+                        out_i32[y_ch + lo] = acc
+                    }
+                }
+            }
+        } else if g == 1u64 {
+            // 1D standard ConvInteger via im2col + i32_gemm_i8_lhs (k==1, stride==1, pad==0 avoids im2col indexing!)
+            let k_dim = c_in * k
+            let col: Vec<i32> = Vec.with_capacity(k_dim * l_out)
+            for _ in 0u64..(k_dim * l_out) { col.push(0i32) }
+            for n in 0u64..batch {
+                let x_b = n * c_in * l_in
+                if k == 1u64 && stride == 1u64 && pad_l == 0u64 && pad_r == 0u64 {
+                    let sz = c_in * l_in
+                    if x_signed {
+                        for idx in 0u64..sz { col[idx] = x.u8s[x_b + idx].to_i8().to_i32() - xzp }
+                    } else {
+                        for idx in 0u64..sz { col[idx] = x.u8s[x_b + idx].to_i32() - xzp }
+                    }
+                } else {
+                    for ci in 0u64..c_in {
+                        let x_ch = x_b + ci * l_in
+                        for ki in 0u64..k {
+                            let col_row = (ci * k + ki) * l_out
+                            let k_off = ki * dil
+                            for lo in 0u64..l_out {
+                                let pos = lo * stride + k_off
+                                if pos >= pad_l && pos < pad_l + l_in {
+                                    let xv = if x_signed { x.u8s[x_ch + (pos - pad_l)].to_i8().to_i32() } else { x.u8s[x_ch + (pos - pad_l)].to_i32() }
+                                    col[col_row + lo] = xv - xzp
+                                } else {
+                                    col[col_row + lo] = 0i32
+                                }
+                            }
+                        }
+                    }
+                }
+                let y_off = n * c_out * l_out
+                i32_gemm_i8_lhs(c_out, l_out, k_dim, w.u8s.view_of(), w_signed, wzp, col.view_of(), mut out_i32.slice_mut(y_off, y_off + c_out * l_out))
+            }
+        } else {
+            fail Error.InferenceFailed { message: "ConvInteger 1D non-depthwise group=${g} not supported" }
+        }
+
+        let out_i64: Vec<i64> = Vec.with_capacity(out_total)
+        for v in out_i32 { out_i64.push(v.to_i64()) }
+        return Tensor.from_i64([batch, c_out, l_out], move out_i64)
+    }
+
+    // ---- 2D ConvInteger [N, C, H, W] ----
+    let h_in = x.shape[2]
+    let w_in = x.shape[3]
+    let kh = w.shape[2]
+    let kw = w.shape[3]
+    let sh = if strides.is_empty() { 1u64 } else { strides[0] }
+    let sw = if strides.len() >= 2u64 { strides[1] } else { sh }
+    let pt = if pads.is_empty() { 0u64 } else { pads[0] }
+    let pl = if pads.len() >= 2u64 { pads[1] } else { pt }
+    let pb = if pads.len() >= 3u64 { pads[2] } else { pt }
+    let pr = if pads.len() >= 4u64 { pads[3] } else { pl }
+    let dh = if dilations.is_empty() { 1u64 } else { dilations[0] }
+    let dw = if dilations.len() >= 2u64 { dilations[1] } else { dh }
+    let eff_kh = (kh - 1u64) * dh + 1u64
+    let eff_kw = (kw - 1u64) * dw + 1u64
+    let h_out: u64 = if h_in + pt + pb < eff_kh { 0u64 } else { (h_in + pt + pb - eff_kh) / sh + 1u64 }
+    let w_out: u64 = if w_in + pl + pr < eff_kw { 0u64 } else { (w_in + pl + pr - eff_kw) / sw + 1u64 }
+    let hw_out = h_out * w_out
+    let hw_in = h_in * w_in
+    let out_total = batch * c_out * hw_out
+    if out_total == 0u64 {
+        return Tensor.from_i64([batch, c_out, h_out, w_out], [])
+    }
+    let out_i32: Vec<i32> = Vec.with_capacity(out_total)
+    for _ in 0u64..out_total { out_i32.push(0i32) }
+
+    if g == c_in && c_out == c_in && kw_in == 1u64 {
+        // 2D depthwise ConvInteger fast path
+        for n in 0u64..batch {
+            let x_b = n * c_in * hw_in
+            let y_b = n * c_out * hw_out
+            for c in 0u64..c_in {
+                let x_ch = x_b + c * hw_in
+                let y_ch = y_b + c * hw_out
+                let w_ch = c * kh * kw
+                for oh in 0u64..h_out {
+                    for ow in 0u64..w_out {
+                        let acc: i32 = 0i32
+                        for khi in 0u64..kh {
+                            let ih_p = oh * sh + khi * dh
+                            if ih_p >= pt && ih_p < pt + h_in {
+                                let ih = ih_p - pt
+                                for kwi in 0u64..kw {
+                                    let iw_p = ow * sw + kwi * dw
+                                    if iw_p >= pl && iw_p < pl + w_in {
+                                        let iw = iw_p - pl
+                                        let xv = (if x_signed { x.u8s[x_ch + ih * w_in + iw].to_i8().to_i32() } else { x.u8s[x_ch + ih * w_in + iw].to_i32() }) - xzp
+                                        let wv = (if w_signed { w.u8s[w_ch + khi * kw + kwi].to_i8().to_i32() } else { w.u8s[w_ch + khi * kw + kwi].to_i32() }) - wzp
+                                        acc += xv * wv
+                                    }
+                                }
+                            }
+                        }
+                        out_i32[y_ch + oh * w_out + ow] = acc
+                    }
+                }
+            }
+        }
+    } else if g == 1u64 {
+        let k_dim = c_in * kh * kw
+        let col: Vec<i32> = Vec.with_capacity(k_dim * hw_out)
+        for _ in 0u64..(k_dim * hw_out) { col.push(0i32) }
+        for n in 0u64..batch {
+            let x_b = n * c_in * hw_in
+            if kh == 1u64 && kw == 1u64 && sh == 1u64 && sw == 1u64 && pt == 0u64 && pl == 0u64 && pb == 0u64 && pr == 0u64 {
+                let sz = c_in * hw_in
+                if x_signed {
+                    for idx in 0u64..sz { col[idx] = x.u8s[x_b + idx].to_i8().to_i32() - xzp }
+                } else {
+                    for idx in 0u64..sz { col[idx] = x.u8s[x_b + idx].to_i32() - xzp }
+                }
+            } else {
+                for ci in 0u64..c_in {
+                    let x_ch = x_b + ci * hw_in
+                    for khi in 0u64..kh {
+                        for kwi in 0u64..kw {
+                            let col_row = ((ci * kh + khi) * kw + kwi) * hw_out
+                            for oh in 0u64..h_out {
+                                let ih_p = oh * sh + khi * dh
+                                let in_h = ih_p >= pt && ih_p < pt + h_in
+                                let ih = if in_h { ih_p - pt } else { 0u64 }
+                                for ow in 0u64..w_out {
+                                    let iw_p = ow * sw + kwi * dw
+                                    if in_h && iw_p >= pl && iw_p < pl + w_in {
+                                        let iw = iw_p - pl
+                                        let xv = if x_signed { x.u8s[x_ch + ih * w_in + iw].to_i8().to_i32() } else { x.u8s[x_ch + ih * w_in + iw].to_i32() }
+                                        col[col_row + oh * w_out + ow] = xv - xzp
+                                    } else {
+                                        col[col_row + oh * w_out + ow] = 0i32
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let y_off = n * c_out * hw_out
+            i32_gemm_i8_lhs(c_out, hw_out, k_dim, w.u8s.view_of(), w_signed, wzp, col.view_of(), mut out_i32.slice_mut(y_off, y_off + c_out * hw_out))
+        }
+    } else {
+        fail Error.InferenceFailed { message: "ConvInteger 2D non-depthwise group=${g} not supported" }
+    }
+
+    let out_i64: Vec<i64> = Vec.with_capacity(out_total)
+    for v in out_i32 { out_i64.push(v.to_i64()) }
+    Tensor.from_i64([batch, c_out, h_out, w_out], move out_i64)
+}
+
+/// Executes `com.microsoft.DynamicQuantizeLSTM` (single-direction forward LSTM).
+/// `W` has shape `[1, input_size, 4*H]`, `R` has shape `[1, H, 4*H]`, `B` has shape `[1, 8*H]`.
+/// Gate order is ONNX IOFC: `[i, o, f, c]`.
+priv fn exec_dynamic_quantize_lstm(
+    x: Tensor,
+    w: Tensor,
+    r: Tensor,
+    b_opt: Option<view Tensor>,
+    h0_opt: Option<view Tensor>,
+    c0_opt: Option<view Tensor>,
+    w_scale: Tensor,
+    w_zp_opt: Option<view Tensor>,
+    r_scale: Tensor,
+    r_zp_opt: Option<view Tensor>,
+    hidden_size: u64,
+) -> (Tensor, Tensor, Tensor) needs { IntGemm } fails { Error } {
+    if x.shape.len() != 3u64 {
+        fail Error.InferenceFailed { message: "DynamicQuantizeLSTM expects 3D X [seq, batch, input]" }
+    }
+    let seq_len = x.shape[0]
+    let batch = x.shape[1]
+    let in_dim = x.shape[2]
+    let h_dim = hidden_size
+    let gates_dim = 4u64 * h_dim
+
+    let w_sc = w_scale.f32s[0]
+    let w_zp: i32 = match w_zp_opt { .Some(t) => read_byte_as_i32(t, 0u64), .None => 0i32 }
+    let r_sc = r_scale.f32s[0]
+    let r_zp: i32 = match r_zp_opt { .Some(t) => read_byte_as_i32(t, 0u64), .None => 0i32 }
+    let w_signed = w.dtype == DTYPE_INT8
+    let r_signed = r.dtype == DTYPE_INT8
+
+    let h_cur: Vec<f32> = Vec.with_capacity(batch * h_dim)
+    let c_cur: Vec<f32> = Vec.with_capacity(batch * h_dim)
+    match h0_opt {
+        .Some(ht) => { for v in ht.f32s { h_cur.push(v) } }
+        .None => { for _ in 0u64..(batch * h_dim) { h_cur.push(0.0f32) } }
+    }
+    match c0_opt {
+        .Some(ct) => { for v in ct.f32s { c_cur.push(v) } }
+        .None => { for _ in 0u64..(batch * h_dim) { c_cur.push(0.0f32) } }
+    }
+
+    let y_all: Vec<f32> = Vec.with_capacity(seq_len * batch * h_dim)
+    let wx_i32: Vec<i32> = Vec.with_capacity(batch * gates_dim)
+    let rh_i32: Vec<i32> = Vec.with_capacity(batch * gates_dim)
+    for _ in 0u64..(batch * gates_dim) {
+        wx_i32.push(0i32)
+        rh_i32.push(0i32)
+    }
+
+    for t in 0u64..seq_len {
+        let x_slice: Vec<f32> = Vec.with_capacity(batch * in_dim)
+        let x_off = t * batch * in_dim
+        for i in 0u64..(batch * in_dim) { x_slice.push(x.f32s[x_off + i]) }
+        let (xq, x_sc_t, x_zp_t) = exec_dynamic_quantize_linear(Tensor.from_f32([batch, in_dim], move x_slice))
+        let x_sc = x_sc_t.f32s[0]
+        let x_zp = x_zp_t.u8s[0].to_i32()
+        let x_adj: Vec<i32> = Vec.with_capacity(batch * in_dim)
+        let x_rsums: Vec<i32> = Vec.with_capacity(batch)
+        for bi in 0u64..batch {
+            let rs: i32 = 0i32
+            for j in 0u64..in_dim {
+                let v = xq.u8s[bi * in_dim + j].to_i32() - x_zp
+                x_adj.push(v)
+                rs += v
+            }
+            x_rsums.push(rs)
+        }
+
+        let (hq, h_sc_t, h_zp_t) = exec_dynamic_quantize_linear(Tensor.from_f32([batch, h_dim], h_cur.clone()))
+        let h_sc = h_sc_t.f32s[0]
+        let h_zp = h_zp_t.u8s[0].to_i32()
+        let h_adj: Vec<i32> = Vec.with_capacity(batch * h_dim)
+        let h_rsums: Vec<i32> = Vec.with_capacity(batch)
+        for bi in 0u64..batch {
+            let rs: i32 = 0i32
+            for j in 0u64..h_dim {
+                let v = hq.u8s[bi * h_dim + j].to_i32() - h_zp
+                h_adj.push(v)
+                rs += v
+            }
+            h_rsums.push(rs)
+        }
+
+        for idx in 0u64..(batch * gates_dim) {
+            wx_i32[idx] = 0i32
+            rh_i32[idx] = 0i32
+        }
+        i32_gemm_byte_rhs(batch, gates_dim, in_dim, x_adj.view_of(), w.u8s.view_of(), w_signed, mut wx_i32.slice_mut(0u64, batch * gates_dim))
+        i32_gemm_byte_rhs(batch, gates_dim, h_dim, h_adj.view_of(), r.u8s.view_of(), r_signed, mut rh_i32.slice_mut(0u64, batch * gates_dim))
+
+        let scale_xw = x_sc * w_sc
+        let scale_hr = h_sc * r_sc
+        for bi in 0u64..batch {
+            let g_off = bi * gates_dim
+            let h_off = bi * h_dim
+            let corr_w = x_rsums[bi] * w_zp
+            let corr_r = h_rsums[bi] * r_zp
+            for j in 0u64..h_dim {
+                let gi = (wx_i32[g_off + j] - corr_w).to_f32() * scale_xw + (rh_i32[g_off + j] - corr_r).to_f32() * scale_hr
+                let go = (wx_i32[g_off + h_dim + j] - corr_w).to_f32() * scale_xw + (rh_i32[g_off + h_dim + j] - corr_r).to_f32() * scale_hr
+                let gf = (wx_i32[g_off + 2u64 * h_dim + j] - corr_w).to_f32() * scale_xw + (rh_i32[g_off + 2u64 * h_dim + j] - corr_r).to_f32() * scale_hr
+                let gc = (wx_i32[g_off + 3u64 * h_dim + j] - corr_w).to_f32() * scale_xw + (rh_i32[g_off + 3u64 * h_dim + j] - corr_r).to_f32() * scale_hr
+                if b_opt is .Some(bt) {
+                    gi += bt.f32s[j] + bt.f32s[gates_dim + j]
+                    go += bt.f32s[h_dim + j] + bt.f32s[gates_dim + h_dim + j]
+                    gf += bt.f32s[2u64 * h_dim + j] + bt.f32s[gates_dim + 2u64 * h_dim + j]
+                    gc += bt.f32s[3u64 * h_dim + j] + bt.f32s[gates_dim + 3u64 * h_dim + j]
+                }
+                let it = 1.0f32 / (1.0f32 + std.f32.exp(-gi))
+                let ot = 1.0f32 / (1.0f32 + std.f32.exp(-go))
+                let ft = 1.0f32 / (1.0f32 + std.f32.exp(-gf))
+                let ct_cand = std.f32.tanh(gc)
+                let c_new = ft * c_cur[h_off + j] + it * ct_cand
+                let h_new = ot * std.f32.tanh(c_new)
+                c_cur[h_off + j] = c_new
+                h_cur[h_off + j] = h_new
+                y_all.push(h_new)
+            }
+        }
+    }
+
+    (
+        Tensor.from_f32([seq_len, 1u64, batch, h_dim], move y_all),
+        Tensor.from_f32([1u64, batch, h_dim], move h_cur),
+        Tensor.from_f32([1u64, batch, h_dim], move c_cur),
+    )
+}

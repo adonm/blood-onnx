@@ -6,34 +6,58 @@ namespace onnx
 priv enum CompiledOp {
     Constant { value: Tensor }
     ConstantOfShape { fill_int: bool, fill_f32: f32, fill_i64: i64 }
+    Identity
     Cast { to: i32 }
     Shape { start: i64, end_opt: Option<i64> }
     Equal
+    Less
+    LessOrEqual
+    Greater
+    GreaterOrEqual
+    And
+    Not
+    Where
+    Range
+    Expand
+    Tile
     Reshape { allowzero: i64 }
     Transpose { perm: Vec<u64> }
     Slice
     Concat { axis: i64 }
     Split { axis: i64 }
     Gather { axis: i64 }
-    Unsqueeze
-    Squeeze
-    Pad { mode_reflect: bool }
-    Conv1d { stride: u64, pad_l: u64, pad_r: u64 }
+    Unsqueeze { axes: Vec<i64> }
+    Squeeze { axes: Vec<i64> }
+    Pad { mode: u8 }
+    Conv1d { stride: u64, pad_l: u64, pad_r: u64, dilation: u64, group: u64 }
+    ConvTranspose1d { stride: u64, pad_l: u64, pad_r: u64, dilation: u64, group: u64, output_padding: u64 }
     MatMul
     Gemm { alpha: f32, beta: f32, trans_a: bool, trans_b: bool }
     Add
+    Sub
     Mul
     Div
     Pow
+    Neg
     Sqrt
+    Reciprocal
+    Sin
+    Cos
+    Exp
     Erf
     Relu
+    Elu { alpha: f32 }
     Sigmoid
     Tanh
     LayerNorm { axis: i64, eps: f32 }
     Softmax { axis: i64 }
     ReduceMean { axes: Vec<i64>, keepdims: bool }
     ReduceSum { axes: Vec<i64>, keepdims: bool }
+    DynamicQuantizeLinear
+    DequantizeLinear { axis: i64 }
+    MatMulInteger
+    ConvInteger { strides: Vec<u64>, pads: Vec<u64>, dilations: Vec<u64>, group: u64 }
+    DynamicQuantizeLSTM { hidden_size: u64 }
 }
 
 priv struct CompiledNode {
@@ -121,8 +145,10 @@ priv fn clone_tensor(t: Tensor) -> Tensor {
     Tensor {
         shape: t.shape.clone(),
         is_int: t.is_int,
+        dtype: t.dtype,
         f32s: t.f32s.clone(),
         i64s: t.i64s.clone(),
+        u8s: t.u8s.clone(),
     }
 }
 
@@ -180,13 +206,32 @@ priv fn compile_graph_direct(graph: Graph, extra_inputs: Vec<str>) -> CompiledGr
         }
         let out_ids: Vec<u64> = Vec.with_capacity(n.outputs.len())
         for nm in n.outputs {
-            out_ids.push(intern_slot(mut slots, nm))
+            if nm.is_empty() {
+                out_ids.push(std.u64.MAX)
+            } else {
+                out_ids.push(intern_slot(mut slots, nm))
+            }
         }
         let attrs = n.attrs.view_of()
         let op: CompiledOp = if n.op_type == "Constant" {
-            let val = match find_attr_tensor(attrs, "value") {
+            let val: Tensor = match find_attr_tensor(attrs, "value") {
                 .Some(t) => move t,
-                .None => fail Error.CompileFailed { message: "Constant node missing value tensor" },
+                .None => {
+                    if find_attr_i_opt(attrs, "value_int") is .Some(iv) {
+                        Tensor.from_i64([], [iv])
+                    } else if !find_attr_ints(attrs, "value_ints").is_empty() {
+                        let vi = find_attr_ints(attrs, "value_ints")
+                        let n_vi = vi.len()
+                        Tensor.from_i64([n_vi], move vi)
+                    } else {
+                        let fv = find_attr_f(attrs, "value_float", std.f32.NAN)
+                        if !std.f32.is_nan(fv) {
+                            Tensor.from_f32([], [fv])
+                        } else {
+                            fail Error.CompileFailed { message: "Constant node missing value tensor" }
+                        }
+                    }
+                }
             }
             CompiledOp.Constant { value: move val }
         } else if n.op_type == "ConstantOfShape" {
@@ -200,6 +245,8 @@ priv fn compile_graph_direct(graph: Graph, extra_inputs: Vec<str>) -> CompiledGr
                 }
                 .None => CompiledOp.ConstantOfShape { fill_int: false, fill_f32: 0.0f32, fill_i64: 0i64 },
             }
+        } else if n.op_type == "Identity" {
+            CompiledOp.Identity
         } else if n.op_type == "Cast" {
             CompiledOp.Cast { to: find_attr_i(attrs, "to", 1i64).to_i32() }
         } else if n.op_type == "Shape" {
@@ -209,6 +256,26 @@ priv fn compile_graph_direct(graph: Graph, extra_inputs: Vec<str>) -> CompiledGr
             }
         } else if n.op_type == "Equal" {
             CompiledOp.Equal
+        } else if n.op_type == "Less" {
+            CompiledOp.Less
+        } else if n.op_type == "LessOrEqual" {
+            CompiledOp.LessOrEqual
+        } else if n.op_type == "Greater" {
+            CompiledOp.Greater
+        } else if n.op_type == "GreaterOrEqual" {
+            CompiledOp.GreaterOrEqual
+        } else if n.op_type == "And" {
+            CompiledOp.And
+        } else if n.op_type == "Not" {
+            CompiledOp.Not
+        } else if n.op_type == "Where" {
+            CompiledOp.Where
+        } else if n.op_type == "Range" {
+            CompiledOp.Range
+        } else if n.op_type == "Expand" {
+            CompiledOp.Expand
+        } else if n.op_type == "Tile" {
+            CompiledOp.Tile
         } else if n.op_type == "Reshape" {
             CompiledOp.Reshape { allowzero: find_attr_i(attrs, "allowzero", 0i64) }
         } else if n.op_type == "Transpose" {
@@ -225,19 +292,35 @@ priv fn compile_graph_direct(graph: Graph, extra_inputs: Vec<str>) -> CompiledGr
         } else if n.op_type == "Gather" {
             CompiledOp.Gather { axis: find_attr_i(attrs, "axis", 0i64) }
         } else if n.op_type == "Unsqueeze" {
-            CompiledOp.Unsqueeze
+            CompiledOp.Unsqueeze { axes: find_attr_ints(attrs, "axes") }
         } else if n.op_type == "Squeeze" {
-            CompiledOp.Squeeze
+            CompiledOp.Squeeze { axes: find_attr_ints(attrs, "axes") }
         } else if n.op_type == "Pad" {
-            let mode = find_attr_s(attrs, "mode", "constant")
-            CompiledOp.Pad { mode_reflect: mode == "reflect" }
+            let mode_s = find_attr_s(attrs, "mode", "constant")
+            let mode: u8 = if mode_s == "reflect" { 1u8 } else if mode_s == "edge" { 2u8 } else { 0u8 }
+            CompiledOp.Pad { mode }
         } else if n.op_type == "Conv" {
             let strides = find_attr_ints(attrs, "strides")
             let pads = find_attr_ints(attrs, "pads")
+            let dilations = find_attr_ints(attrs, "dilations")
+            let group = find_attr_i(attrs, "group", 1i64).to_u64()
             let stride = if strides.is_empty() { 1u64 } else { strides[0].to_u64() }
             let pad_l = if pads.is_empty() { 0u64 } else { pads[0].to_u64() }
             let pad_r = if pads.len() >= 2u64 { pads[1].to_u64() } else { pad_l }
-            CompiledOp.Conv1d { stride, pad_l, pad_r }
+            let dilation = if dilations.is_empty() { 1u64 } else { dilations[0].to_u64() }
+            CompiledOp.Conv1d { stride, pad_l, pad_r, dilation, group }
+        } else if n.op_type == "ConvTranspose" {
+            let strides = find_attr_ints(attrs, "strides")
+            let pads = find_attr_ints(attrs, "pads")
+            let dilations = find_attr_ints(attrs, "dilations")
+            let out_pads = find_attr_ints(attrs, "output_padding")
+            let group = find_attr_i(attrs, "group", 1i64).to_u64()
+            let stride = if strides.is_empty() { 1u64 } else { strides[0].to_u64() }
+            let pad_l = if pads.is_empty() { 0u64 } else { pads[0].to_u64() }
+            let pad_r = if pads.len() >= 2u64 { pads[1].to_u64() } else { pad_l }
+            let dilation = if dilations.is_empty() { 1u64 } else { dilations[0].to_u64() }
+            let output_padding = if out_pads.is_empty() { 0u64 } else { out_pads[0].to_u64() }
+            CompiledOp.ConvTranspose1d { stride, pad_l, pad_r, dilation, group, output_padding }
         } else if n.op_type == "MatMul" {
             CompiledOp.MatMul
         } else if n.op_type == "Gemm" {
@@ -249,18 +332,32 @@ priv fn compile_graph_direct(graph: Graph, extra_inputs: Vec<str>) -> CompiledGr
             }
         } else if n.op_type == "Add" {
             CompiledOp.Add
+        } else if n.op_type == "Sub" {
+            CompiledOp.Sub
         } else if n.op_type == "Mul" {
             CompiledOp.Mul
         } else if n.op_type == "Div" {
             CompiledOp.Div
         } else if n.op_type == "Pow" {
             CompiledOp.Pow
+        } else if n.op_type == "Neg" {
+            CompiledOp.Neg
         } else if n.op_type == "Sqrt" {
             CompiledOp.Sqrt
+        } else if n.op_type == "Reciprocal" {
+            CompiledOp.Reciprocal
+        } else if n.op_type == "Sin" {
+            CompiledOp.Sin
+        } else if n.op_type == "Cos" {
+            CompiledOp.Cos
+        } else if n.op_type == "Exp" {
+            CompiledOp.Exp
         } else if n.op_type == "Erf" {
             CompiledOp.Erf
         } else if n.op_type == "Relu" {
             CompiledOp.Relu
+        } else if n.op_type == "Elu" {
+            CompiledOp.Elu { alpha: find_attr_f(attrs, "alpha", 1.0f32) }
         } else if n.op_type == "Sigmoid" {
             CompiledOp.Sigmoid
         } else if n.op_type == "Tanh" {
@@ -282,6 +379,26 @@ priv fn compile_graph_direct(graph: Graph, extra_inputs: Vec<str>) -> CompiledGr
                 axes: find_attr_ints(attrs, "axes"),
                 keepdims: find_attr_i(attrs, "keepdims", 1i64) != 0i64,
             }
+        } else if n.op_type == "DynamicQuantizeLinear" {
+            CompiledOp.DynamicQuantizeLinear
+        } else if n.op_type == "DequantizeLinear" {
+            CompiledOp.DequantizeLinear { axis: find_attr_i(attrs, "axis", 1i64) }
+        } else if n.op_type == "MatMulInteger" {
+            CompiledOp.MatMulInteger
+        } else if n.op_type == "ConvInteger" {
+            let st_i64 = find_attr_ints(attrs, "strides")
+            let pd_i64 = find_attr_ints(attrs, "pads")
+            let dl_i64 = find_attr_ints(attrs, "dilations")
+            let strides: Vec<u64> = Vec.with_capacity(st_i64.len())
+            for v in st_i64 { strides.push(v.to_u64()) }
+            let pads: Vec<u64> = Vec.with_capacity(pd_i64.len())
+            for v in pd_i64 { pads.push(v.to_u64()) }
+            let dilations: Vec<u64> = Vec.with_capacity(dl_i64.len())
+            for v in dl_i64 { dilations.push(v.to_u64()) }
+            let group = find_attr_i(attrs, "group", 1i64).to_u64()
+            CompiledOp.ConvInteger { strides: move strides, pads: move pads, dilations: move dilations, group }
+        } else if n.op_type == "DynamicQuantizeLSTM" {
+            CompiledOp.DynamicQuantizeLSTM { hidden_size: find_attr_i(attrs, "hidden_size", 0i64).to_u64() }
         } else {
             fail Error.CompileFailed { message: "unsupported ONNX op: ${n.op_type}" }
         }

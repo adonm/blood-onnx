@@ -177,3 +177,171 @@ test "decode_model parses minimal ONNX ModelProto bytes and executes" {
     assert outs.len() == 1u64
     assert outs[0].f32s == [3.0f32, -4.0f32, 8.5f32]
 }
+
+test "extended math, comparison, Where, Range, Expand, Tile, and zero-dim ops" {
+    // Sub, Neg, Sin, Cos, Exp, Reciprocal, Elu
+    let g = Graph {
+        name: "ext_math",
+        inputs: ["x", "y"],
+        outputs: ["sub", "neg", "elu", "rec", "wh", "rng", "expd", "tiled"],
+        nodes: [
+            Node { inputs: ["x", "y"], outputs: ["sub"], op_type: "Sub" },
+            Node { inputs: ["sub"], outputs: ["neg"], op_type: "Neg" },
+            Node { inputs: ["neg"], outputs: ["elu"], op_type: "Elu", attrs: [Attr { name: "alpha", f: .Some(1.0f32) }] },
+            Node { inputs: ["y"], outputs: ["rec"], op_type: "Reciprocal" },
+            Node { inputs: ["x", "y"], outputs: ["gt"], op_type: "Greater" },
+            Node { inputs: ["gt", "x", "y"], outputs: ["wh"], op_type: "Where" },
+            Node { inputs: ["r0", "r1", "r2"], outputs: ["rng"], op_type: "Range" },
+            Node { inputs: ["rng", "sh_exp"], outputs: ["expd"], op_type: "Expand" },
+            Node { inputs: ["x", "rep"], outputs: ["tiled"], op_type: "Tile" },
+        ],
+        initializers: {
+            let m: Map<str, Tensor> = Map.new()
+            m.insert("r0", Tensor.from_i64([], [0i64]))
+            m.insert("r1", Tensor.from_i64([], [3i64]))
+            m.insert("r2", Tensor.from_i64([], [1i64]))
+            m.insert("sh_exp", Tensor.from_i64([2u64], [2i64, 3i64]))
+            m.insert("rep", Tensor.from_i64([1u64], [2i64]))
+            move m
+        },
+    }
+    let c = compile_graph(g)?
+    let outs = c.run_fast([
+        ("x", Tensor.from_f32([3u64], [1.0f32, 4.0f32, 2.0f32])),
+        ("y", Tensor.from_f32([3u64], [2.0f32, 2.0f32, 4.0f32])),
+    ])?
+    assert outs[0].f32s == [-1.0f32, 2.0f32, -2.0f32]
+    assert outs[1].f32s == [1.0f32, -2.0f32, 2.0f32]
+    assert approx_eq(outs[2].f32s[0], 1.0f32, 1e-5f32)
+    assert approx_eq(outs[2].f32s[1], std.f32.exp(-2.0f32) - 1.0f32, 1e-5f32)
+    assert outs[3].f32s == [0.5f32, 0.5f32, 0.25f32]
+    assert outs[4].f32s == [2.0f32, 4.0f32, 4.0f32]
+    assert outs[5].i64s == [0i64, 1i64, 2i64]
+    assert outs[6].shape == [2u64, 3u64]
+    assert outs[6].i64s == [0i64, 1i64, 2i64, 0i64, 1i64, 2i64]
+    assert outs[7].f32s == [1.0f32, 4.0f32, 2.0f32, 1.0f32, 4.0f32, 2.0f32]
+
+    // Zero-dim Concat + MatMul safety (e.g. empty KV-cache prefill)
+    let g0 = Graph {
+        name: "zero_kv",
+        inputs: ["past", "cur"],
+        outputs: ["cat"],
+        nodes: [
+            Node { inputs: ["past", "cur"], outputs: ["cat"], op_type: "Concat", attrs: [Attr { name: "axis", i: .Some(2i64) }] },
+        ],
+    }
+    let c0 = compile_graph(g0)?
+    let o0 = c0.run_fast([
+        ("past", Tensor.zeros_f32([1u64, 2u64, 0u64, 4u64])),
+        ("cur", Tensor.zeros_f32([1u64, 2u64, 3u64, 4u64])),
+    ])?
+    assert o0[0].shape == [1u64, 2u64, 3u64, 4u64]
+}
+
+test "ConvTranspose1d standard and depthwise match expected outputs" {
+    let inits: Map<str, Tensor> = Map.new()
+    // Standard: W[C_in=1, C_out=1, K=2] = [1, 2], stride=2
+    inits.insert("w1", Tensor.from_f32([1u64, 1u64, 2u64], [1.0f32, 2.0f32]))
+    // Depthwise: group=2, W[C_in=2, C_out/g=1, K=2] = [[1, 3], [2, 4]], stride=2
+    inits.insert("w2", Tensor.from_f32([2u64, 1u64, 2u64], [1.0f32, 3.0f32, 2.0f32, 4.0f32]))
+
+    let g = Graph {
+        name: "convt",
+        inputs: ["x1", "x2"],
+        outputs: ["y1", "y2"],
+        initializers: move inits,
+        nodes: [
+            Node {
+                inputs: ["x1", "w1"],
+                outputs: ["y1"],
+                op_type: "ConvTranspose",
+                attrs: [
+                    Attr { name: "strides", ints: [2i64] },
+                    Attr { name: "pads", ints: [0i64, 0i64] },
+                    Attr { name: "group", i: .Some(1i64) },
+                ],
+            },
+            Node {
+                inputs: ["x2", "w2"],
+                outputs: ["y2"],
+                op_type: "ConvTranspose",
+                attrs: [
+                    Attr { name: "strides", ints: [2i64] },
+                    Attr { name: "pads", ints: [0i64, 0i64] },
+                    Attr { name: "group", i: .Some(2i64) },
+                ],
+            },
+        ],
+    }
+    let c = compile_graph(g)?
+    let outs = c.run_fast([
+        ("x1", Tensor.from_f32([1u64, 1u64, 2u64], [3.0f32, 5.0f32])),
+        ("x2", Tensor.from_f32([1u64, 2u64, 2u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32])),
+    ])?
+    assert outs[0].shape == [1u64, 1u64, 4u64]
+    assert outs[0].f32s == [3.0f32, 6.0f32, 5.0f32, 10.0f32]
+    assert outs[1].shape == [1u64, 2u64, 4u64]
+    assert outs[1].f32s == [1.0f32, 3.0f32, 2.0f32, 6.0f32, 6.0f32, 12.0f32, 8.0f32, 16.0f32]
+}
+
+test "DynamicQuantizeLinear, DequantizeLinear, MatMulInteger, ConvInteger, and DynamicQuantizeLSTM" {
+    let inits: Map<str, Tensor> = Map.new()
+    // MatMulInteger weight B[2, 2] i8 = [[1, -2], [3, 4]], bzp = 0
+    inits.insert("B", Tensor.from_i8([2u64, 2u64], [1u8, 254u8, 3u8, 4u8]))
+    inits.insert("bzp", Tensor.from_i8([], [0u8]))
+    // ConvInteger 1D pointwise W[2, 2, 1] i8 = [[[1], [2]], [[-1], [1]]]
+    inits.insert("W_conv", Tensor.from_i8([2u64, 2u64, 1u64], [1u8, 2u8, 255u8, 1u8]))
+    inits.insert("wzp", Tensor.from_i8([], [0u8]))
+    // DynamicQuantizeLSTM tiny H=1, in=1: W[1, 1, 4], R[1, 1, 4], B[1, 8]
+    inits.insert("lstm_w", Tensor.from_i8([1u64, 1u64, 4u64], [10u8, 10u8, 10u8, 10u8]))
+    inits.insert("lstm_r", Tensor.from_i8([1u64, 1u64, 4u64], [0u8, 0u8, 0u8, 0u8]))
+    inits.insert("lstm_b", Tensor.zeros_f32([1u64, 8u64]))
+    inits.insert("lstm_sc", Tensor.from_f32([1u64], [0.1f32]))
+    inits.insert("lstm_zp", Tensor.from_i8([1u64], [0u8]))
+
+    let g = Graph {
+        name: "quant_ops",
+        inputs: ["x", "cx", "lx"],
+        outputs: ["deq", "mm", "conv", "ly"],
+        initializers: move inits,
+        nodes: [
+            Node { inputs: ["x"], outputs: ["xq", "xsc", "xzp"], op_type: "DynamicQuantizeLinear" },
+            Node { inputs: ["xq", "xsc", "xzp"], outputs: ["deq"], op_type: "DequantizeLinear" },
+            Node { inputs: ["xq", "B", "xzp", "bzp"], outputs: ["mm"], op_type: "MatMulInteger" },
+            Node { inputs: ["cx"], outputs: ["cxq", "cxsc", "cxzp"], op_type: "DynamicQuantizeLinear" },
+            Node {
+                inputs: ["cxq", "W_conv", "cxzp", "wzp"],
+                outputs: ["conv"],
+                op_type: "ConvInteger",
+                attrs: [
+                    Attr { name: "strides", ints: [1i64] },
+                    Attr { name: "pads", ints: [0i64, 0i64] },
+                    Attr { name: "group", i: .Some(1i64) },
+                ],
+            },
+            Node {
+                inputs: ["lx", "lstm_w", "lstm_r", "lstm_b", "", "", "", "", "lstm_sc", "lstm_zp", "lstm_sc", "lstm_zp"],
+                outputs: ["ly", "lyh", "lyc"],
+                op_type: "DynamicQuantizeLSTM",
+                attrs: [Attr { name: "hidden_size", i: .Some(1i64) }],
+            },
+        ],
+    }
+
+    let c = compile_graph(g)?
+    let outs = c.run_fast([
+        ("x", Tensor.from_f32([1u64, 2u64], [0.0f32, 2.55f32])),
+        ("cx", Tensor.from_f32([1u64, 2u64, 1u64], [0.0f32, 2.55f32])),
+        ("lx", Tensor.from_f32([1u64, 1u64, 1u64], [1.0f32])),
+    ])?
+    // DynamicQuantizeLinear([0.0, 2.55]) -> scale=0.01, zp=0, q=[0, 255]
+    assert approx_eq(outs[0].f32s[0], 0.0f32, 1e-4f32)
+    assert approx_eq(outs[0].f32s[1], 2.55f32, 1e-4f32)
+    // [0, 255] @ [[1, -2], [3, 4]] = [765, 1020]
+    assert outs[1].i64s == [765i64, 1020i64]
+    // ConvInteger([0, 255] with W=[[1, 2], [-1, 1]]) = [510, 255]
+    assert outs[2].i64s == [510i64, 255i64]
+    // DynamicQuantizeLSTM produces finite bounded output in (-1, 1)
+    assert outs[3].shape == [1u64, 1u64, 1u64, 1u64]
+    assert outs[3].f32s[0] > 0.0f32 && outs[3].f32s[0] < 1.0f32
+}

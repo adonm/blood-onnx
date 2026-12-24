@@ -2,19 +2,28 @@
 /// decoder built directly on Blood's zero-cap `pkg/proto` wire reader.
 namespace onnx
 
-/// ONNX `TensorProto.DataType` values needed for Silero VAD & Smart Turn.
+/// ONNX `TensorProto.DataType` values supported by `blood-onnx`.
 pub const DTYPE_FLOAT: i32 = 1i32
+pub const DTYPE_UINT8: i32 = 2i32
+pub const DTYPE_INT8: i32 = 3i32
 pub const DTYPE_INT32: i32 = 6i32
 pub const DTYPE_INT64: i32 = 7i32
 pub const DTYPE_BOOL: i32 = 9i32
+pub const DTYPE_DOUBLE: i32 = 11i32
 
-/// Decoded ONNX tensor value (either `f32` or `i64` storage, row-major).
+/// Decoded ONNX tensor value (`f32`, `i64`, or compact 1-byte `u8`/`i8` storage, row-major).
 @derive(std.Eq, std.Show)
 pub struct Tensor {
     pub shape: Vec<u64> = [],
     pub is_int: bool = false,
+    pub dtype: i32 = DTYPE_FLOAT,
     pub f32s: Vec<f32> = [],
     pub i64s: Vec<i64> = [],
+    pub u8s: Vec<u8> = [],
+}
+
+pub fn Tensor.is_bytes(t: Tensor) -> bool {
+    t.dtype == DTYPE_UINT8 || t.dtype == DTYPE_INT8
 }
 
 pub fn Tensor.numel(t: Tensor) -> u64 {
@@ -34,7 +43,7 @@ pub fn Tensor.zeros_f32(move shape: Vec<u64>) -> Tensor {
     for _ in 0u64..n {
         f32s.push(0.0f32)
     }
-    Tensor { shape: move shape, is_int: false, f32s: move f32s, i64s: [] }
+    Tensor { shape: move shape, is_int: false, dtype: DTYPE_FLOAT, f32s: move f32s, i64s: [], u8s: [] }
 }
 
 pub fn Tensor.zeros_i64(move shape: Vec<u64>) -> Tensor {
@@ -46,15 +55,23 @@ pub fn Tensor.zeros_i64(move shape: Vec<u64>) -> Tensor {
     for _ in 0u64..n {
         i64s.push(0i64)
     }
-    Tensor { shape: move shape, is_int: true, f32s: [], i64s: move i64s }
+    Tensor { shape: move shape, is_int: true, dtype: DTYPE_INT64, f32s: [], i64s: move i64s, u8s: [] }
 }
 
 pub fn Tensor.from_f32(move shape: Vec<u64>, move f32s: Vec<f32>) -> Tensor {
-    Tensor { shape: move shape, is_int: false, f32s: move f32s, i64s: [] }
+    Tensor { shape: move shape, is_int: false, dtype: DTYPE_FLOAT, f32s: move f32s, i64s: [], u8s: [] }
 }
 
 pub fn Tensor.from_i64(move shape: Vec<u64>, move i64s: Vec<i64>) -> Tensor {
-    Tensor { shape: move shape, is_int: true, f32s: [], i64s: move i64s }
+    Tensor { shape: move shape, is_int: true, dtype: DTYPE_INT64, f32s: [], i64s: move i64s, u8s: [] }
+}
+
+pub fn Tensor.from_u8(move shape: Vec<u64>, move u8s: Vec<u8>) -> Tensor {
+    Tensor { shape: move shape, is_int: false, dtype: DTYPE_UINT8, f32s: [], i64s: [], u8s: move u8s }
+}
+
+pub fn Tensor.from_i8(move shape: Vec<u64>, move u8s: Vec<u8>) -> Tensor {
+    Tensor { shape: move shape, is_int: false, dtype: DTYPE_INT8, f32s: [], i64s: [], u8s: move u8s }
 }
 
 /// Decoded ONNX `AttributeProto`.
@@ -95,9 +112,9 @@ pub struct Model {
 
 priv fn onnx_proto_options() -> proto.Options {
     proto.Options {
-        max_message_bytes: 256_000_000u64,
+        max_message_bytes: 1_073_741_824u64,
         max_depth: 64u64,
-        max_fields: 4_194_304u64,
+        max_fields: 16_777_216u64,
         max_unknown_bytes: 0u64,
         discard_unknown: true,
     }
@@ -276,7 +293,41 @@ priv fn decode_tensor(data: [u8], mut r: proto.Reader) -> (str, Tensor) fails { 
                 i64s.push(if v != 0i32 { 1i64 } else { 0i64 })
             }
         }
-        return (name, Tensor.from_i64(move shape, move i64s))
+        return (name, Tensor { shape: move shape, is_int: true, dtype: DTYPE_BOOL, f32s: [], i64s: move i64s, u8s: [] })
+    }
+
+    if dtype == DTYPE_UINT8 || dtype == DTYPE_INT8 {
+        let u8s: Vec<u8> = []
+        if has_raw {
+            u8s = Vec.with_capacity(raw_len)
+            for i in 0u64..raw_len {
+                u8s.push(data[raw_start + i])
+            }
+        } else {
+            u8s = Vec.with_capacity(int32_vals.len())
+            for v in int32_vals {
+                u8s.push((v & 0xFFi32).to_u8())
+            }
+        }
+        if dtype == DTYPE_UINT8 {
+            return (name, Tensor.from_u8(move shape, move u8s))
+        }
+        return (name, Tensor.from_i8(move shape, move u8s))
+    }
+
+    if dtype == DTYPE_DOUBLE {
+        if has_raw {
+            if (raw_len & 7u64) != 0u64 {
+                fail Error.DecodeFailed { message: "unaligned f64 raw_data in ${name}" }
+            }
+            let count = raw_len / 8u64
+            let f32s: Vec<f32> = Vec.with_capacity(count)
+            for i in 0u64..count {
+                let bits = read_le_u64(data, raw_start + i * 8u64)
+                f32s.push(std.f64.from_bits(bits).to_f32())
+            }
+            return (name, Tensor.from_f32(move shape, move f32s))
+        }
     }
 
     fail Error.DecodeFailed { message: "unsupported ONNX TensorProto data_type ${dtype} in ${name}" }

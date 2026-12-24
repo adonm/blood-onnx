@@ -494,12 +494,12 @@ pub fn CompiledGraph.run_fast(
     }
 }
 
-/// Runs `graph` using `FastBlas` and the caller's `std.tasks.Tasks` pool (multi-threaded).
+/// Runs `graph` using `ParBlas` and `ParIntGemm` on the caller's `std.tasks.Tasks` pool.
 pub fn CompiledGraph.run_parallel(
     graph: CompiledGraph,
     named_inputs: [(str, Tensor)],
 ) -> Vec<Tensor> needs { std.tasks.Tasks } fails { Error } {
-    provide { FastBlas, ParIntGemm } {
+    provide { ParBlas, ParIntGemm } {
         graph.run_core(named_inputs)?
     }
 }

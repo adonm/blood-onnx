@@ -25,21 +25,10 @@ priv fn get_opt_slot(vals: [Option<Tensor>], consts: [Option<Tensor>], inputs: [
     .None
 }
 
-priv fn CompiledGraph.run_core(
+priv fn CompiledGraph.run_core_vals(
     graph: CompiledGraph,
-    named_inputs: [(str, Tensor)],
+    mut vals: Vec<Option<Tensor>>,
 ) -> Vec<Tensor> needs { blas.Blas, IntGemm } fails { Error } {
-    let vals: Vec<Option<Tensor>> = Vec.with_capacity(graph.num_slots)
-    for _ in 0u64..graph.num_slots {
-        vals.push(.None)
-    }
-    for i in 0u64..named_inputs.len() {
-        let (nm, t) = named_inputs[i]
-        if graph.input_slots.lookup(nm) is .Some(sid) {
-            vals[sid] = .Some(clone_tensor(t))
-        }
-    }
-
     let consts = graph.constants.view_of()
     for ni in 0u64..graph.nodes.len() {
         let node = graph.nodes[ni]
@@ -464,14 +453,61 @@ priv fn CompiledGraph.run_core(
                 if outs.len() > 2u64 && outs[2] != std.u64.MAX { vals[outs[2]] = .Some(move yc) }
             }
         }
+        // Release intermediate tensors whose last consumer just finished.
+        for sid in graph.free_after[ni] {
+            vals[sid] = .None
+        }
     }
 
+    // Move output tensors out directly when slots are unique, avoiding KV-cache clones.
     let results: Vec<Tensor> = Vec.with_capacity(graph.output_slots.len())
-    for sid in graph.output_slots {
+    for oi in 0u64..graph.output_slots.len() {
+        let sid = graph.output_slots[oi]
+        let dup_later = for oj in (oi + 1u64)..graph.output_slots.len() {
+            if graph.output_slots[oj] == sid {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup_later && sid < vals.len() && vals[sid] is .Some(_) {
+            let moved = std.mem.replace(mut vals[sid], .None)
+            if move moved is .Some(t) {
+                results.push(move t)
+                continue
+            }
+        }
         let t = get_slot(vals.view_of(), consts, sid)?
         results.push(clone_tensor(t))
     }
     results
+}
+
+priv fn build_vals_borrowed(graph: CompiledGraph, named_inputs: [(str, Tensor)]) -> Vec<Option<Tensor>> {
+    let vals: Vec<Option<Tensor>> = Vec.with_capacity(graph.num_slots)
+    for _ in 0u64..graph.num_slots {
+        vals.push(.None)
+    }
+    for i in 0u64..named_inputs.len() {
+        let (nm, t) = named_inputs[i]
+        if graph.input_slots.lookup(nm) is .Some(sid) {
+            vals[sid] = .Some(clone_tensor(t))
+        }
+    }
+    vals
+}
+
+priv fn build_vals_owned(graph: CompiledGraph, move named_inputs: Vec<(str, Tensor)>) -> Vec<Option<Tensor>> {
+    let vals: Vec<Option<Tensor>> = Vec.with_capacity(graph.num_slots)
+    for _ in 0u64..graph.num_slots {
+        vals.push(.None)
+    }
+    for (nm, t) in move named_inputs {
+        if graph.input_slots.lookup(nm) is .Some(sid) {
+            vals[sid] = .Some(move t)
+        }
+    }
+    vals
 }
 
 /// Runs `graph` with `named_inputs`, returning the graph's output tensors in order.
@@ -479,8 +515,9 @@ pub fn CompiledGraph.run(
     graph: CompiledGraph,
     named_inputs: [(str, Tensor)],
 ) -> Vec<Tensor> needs { blas.Blas } fails { Error } {
+    let vals = build_vals_borrowed(graph, named_inputs)
     provide { SeqIntGemm } {
-        graph.run_core(named_inputs)?
+        graph.run_core_vals(mut vals)?
     }
 }
 
@@ -489,8 +526,9 @@ pub fn CompiledGraph.run_fast(
     graph: CompiledGraph,
     named_inputs: [(str, Tensor)],
 ) -> Vec<Tensor> fails { Error } {
+    let vals = build_vals_borrowed(graph, named_inputs)
     provide { FastBlas, SeqIntGemm } {
-        graph.run_core(named_inputs)?
+        graph.run_core_vals(mut vals)?
     }
 }
 
@@ -499,7 +537,30 @@ pub fn CompiledGraph.run_parallel(
     graph: CompiledGraph,
     named_inputs: [(str, Tensor)],
 ) -> Vec<Tensor> needs { std.tasks.Tasks } fails { Error } {
+    let vals = build_vals_borrowed(graph, named_inputs)
     provide { ParBlas, ParIntGemm } {
-        graph.run_core(named_inputs)?
+        graph.run_core_vals(mut vals)?
+    }
+}
+
+/// Runs `graph` consuming `named_inputs` directly (zero input cloning) with `FastBlas`.
+pub fn CompiledGraph.run_owned_fast(
+    graph: CompiledGraph,
+    move named_inputs: Vec<(str, Tensor)>,
+) -> Vec<Tensor> fails { Error } {
+    let vals = build_vals_owned(graph, move named_inputs)
+    provide { FastBlas, SeqIntGemm } {
+        graph.run_core_vals(mut vals)?
+    }
+}
+
+/// Runs `graph` consuming `named_inputs` directly (zero input cloning) with `ParBlas` and `ParIntGemm`.
+pub fn CompiledGraph.run_owned_parallel(
+    graph: CompiledGraph,
+    move named_inputs: Vec<(str, Tensor)>,
+) -> Vec<Tensor> needs { std.tasks.Tasks } fails { Error } {
+    let vals = build_vals_owned(graph, move named_inputs)
+    provide { ParBlas, ParIntGemm } {
+        graph.run_core_vals(mut vals)?
     }
 }

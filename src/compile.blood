@@ -66,14 +66,15 @@ priv struct CompiledNode {
     outputs: Vec<u64>,
 }
 
-/// Pre-compiled pure-Blood ONNX execution plan with dense integer tensor slots
-/// and pre-populated static constants/weights.
+/// Pre-compiled pure-Blood ONNX execution plan with dense integer tensor slots,
+/// pre-populated static constants/weights, and per-node slot-liveness release lists.
 pub struct CompiledGraph {
     priv num_slots: u64,
     priv input_slots: Map<str, u64>,
     priv output_slots: Vec<u64>,
     priv constants: Vec<Option<Tensor>>,
     priv nodes: Vec<CompiledNode>,
+    priv free_after: Vec<Vec<u64>>,
 }
 
 priv fn find_attr_i(attrs: [Attr], name: str, default: i64) -> i64 {
@@ -160,22 +161,41 @@ pub fn compile_graph(
     outer_inputs: Vec<str> = [],
     select_if_then: bool = true,
 ) -> CompiledGraph fails { Error } {
-    // Handle top-level `If` wrapper (e.g. silero_vad_v6.3.onnx branching 16k vs 8k).
-    for i in 0u64..graph.nodes.len() {
-        if graph.nodes[i].op_type == "If" {
-            let want_attr = if select_if_then { "then_branch" } else { "else_branch" }
-            for j in 0u64..graph.nodes[i].attrs.len() {
-                if graph.nodes[i].attrs[j].name == want_attr && !graph.nodes[i].attrs[j].graphs.is_empty() {
-                    return compile_graph_direct(graph.nodes[i].attrs[j].graphs[0], graph.inputs)?
-                }
-            }
-            fail Error.CompileFailed { message: "If node missing ${want_attr} subgraph" }
-        }
-    }
-    compile_graph_direct(graph, outer_inputs)?
+    compile_graph_owned(graph.clone(), outer_inputs, select_if_then)?
 }
 
-priv fn compile_graph_direct(graph: Graph, extra_inputs: Vec<str>) -> CompiledGraph fails { Error } {
+priv fn compile_graph_owned(
+    move graph: Graph,
+    outer_inputs: Vec<str>,
+    select_if_then: bool,
+) -> CompiledGraph fails { Error } {
+    // Handle top-level `If` wrapper (e.g. silero_vad_v6.3.onnx branching 16k vs 8k).
+    let has_if = for i in 0u64..graph.nodes.len() {
+        if graph.nodes[i].op_type == "If" {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_if {
+        let want_attr = if select_if_then { "then_branch" } else { "else_branch" }
+        let g_inputs = graph.inputs.clone()
+        for i in 0u64..graph.nodes.len() {
+            if graph.nodes[i].op_type == "If" {
+                for j in 0u64..graph.nodes[i].attrs.len() {
+                    if graph.nodes[i].attrs[j].name == want_attr && !graph.nodes[i].attrs[j].graphs.is_empty() {
+                        let sub = graph.nodes[i].attrs[j].graphs[0].clone()
+                        return compile_graph_direct(move sub, g_inputs)?
+                    }
+                }
+                fail Error.CompileFailed { message: "If node missing ${want_attr} subgraph" }
+            }
+        }
+    }
+    compile_graph_direct(move graph, outer_inputs)?
+}
+
+priv fn compile_graph_direct(move graph: Graph, extra_inputs: Vec<str>) -> CompiledGraph fails { Error } {
     let slots: Map<str, u64> = Map.new()
     let input_slots: Map<str, u64> = Map.new()
 
@@ -188,9 +208,11 @@ priv fn compile_graph_direct(graph: Graph, extra_inputs: Vec<str>) -> CompiledGr
         input_slots.insert(inp.clone(), s)
     }
 
-    let init_keys = graph.initializers.keys_view()
-    for i in 0u64..init_keys.len() {
-        let _ = intern_slot(mut slots, init_keys[i])
+    let init_keys: Vec<str> = Vec.with_capacity(graph.initializers.len())
+    for kv in graph.initializers.keys_view() {
+        let k = kv.clone()
+        let _ = intern_slot(mut slots, k)
+        init_keys.push(k)
     }
 
     let compiled_nodes: Vec<CompiledNode> = Vec.with_capacity(graph.nodes.len())
@@ -421,7 +443,7 @@ priv fn compile_graph_direct(graph: Graph, extra_inputs: Vec<str>) -> CompiledGr
     }
     for i in 0u64..init_keys.len() {
         let k = init_keys[i]
-        if slots.lookup(k) is .Some(sid) && graph.initializers.lookup(k) is .Some(tv) {
+        if slots.lookup(k) is .Some(sid) && graph.initializers.remove(k) is .Some(tv) {
             constants[sid] = .Some(move tv)
         }
     }
@@ -445,12 +467,60 @@ priv fn compile_graph_direct(graph: Graph, extra_inputs: Vec<str>) -> CompiledGr
         }
     }
 
+    // Compute per-node slot-liveness release schedule so dead intermediate tensors
+    // are freed immediately instead of accumulating across deep graphs.
+    let n_nodes = live_nodes.len()
+    let is_output: Vec<bool> = Vec.with_capacity(num_slots)
+    let last_use: Vec<i64> = Vec.with_capacity(num_slots)
+    let produced_at: Vec<i64> = Vec.with_capacity(num_slots)
+    for _ in 0u64..num_slots {
+        is_output.push(false)
+        last_use.push(-1i64)
+        produced_at.push(-1i64)
+    }
+    for sid in output_slots {
+        if sid < num_slots {
+            is_output[sid] = true
+        }
+    }
+    for ni in 0u64..n_nodes {
+        let ni_i64 = ni.to_i64()
+        for sid in live_nodes[ni].inputs {
+            if sid != std.u64.MAX && sid < num_slots {
+                last_use[sid] = ni_i64
+            }
+        }
+        for sid in live_nodes[ni].outputs {
+            if sid != std.u64.MAX && sid < num_slots {
+                produced_at[sid] = ni_i64
+            }
+        }
+    }
+    let free_after: Vec<Vec<u64>> = Vec.with_capacity(n_nodes)
+    for _ in 0u64..n_nodes {
+        free_after.push([])
+    }
+    for sid in 0u64..num_slots {
+        if is_output[sid] || constants[sid] is .Some(_) {
+            continue
+        }
+        let lu = last_use[sid]
+        let pa = produced_at[sid]
+        if lu >= 0i64 {
+            free_after[lu.to_u64()].push(sid)
+        } else if pa >= 0i64 {
+            // Unused intermediate output: release immediately after producer.
+            free_after[pa.to_u64()].push(sid)
+        }
+    }
+
     CompiledGraph {
         num_slots,
         input_slots: move input_slots,
         output_slots: move output_slots,
         constants: move constants,
         nodes: move live_nodes,
+        free_after: move free_after,
     }
 }
 
@@ -460,5 +530,5 @@ pub fn compile_model_bytes(
     select_if_then: bool = true,
 ) -> CompiledGraph fails { Error } {
     let model = decode_model(data)?
-    compile_graph(model.graph, [], select_if_then)?
+    compile_graph_owned(move model.graph, [], select_if_then)?
 }

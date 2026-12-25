@@ -210,6 +210,82 @@ priv fn mac_i32_row8_i32(
     }
 }
 
+priv fn mac_i32_4rows_i8(
+    mut d0: [i32], a0: i32,
+    mut d1: [i32], a1: i32,
+    mut d2: [i32], a2: i32,
+    mut d3: [i32], a3: i32,
+    b: [u8],
+) {
+    let n = b.len()
+    if d0.len() < n { n = d0.len() }
+    if d1.len() < n { n = d1.len() }
+    if d2.len() < n { n = d2.len() }
+    if d3.len() < n { n = d3.len() }
+    for j in 0u64..n {
+        let bv = b[j].to_i8().to_i32()
+        d0[j] = d0[j].wrapping_add(a0.wrapping_mul(bv))
+        d1[j] = d1[j].wrapping_add(a1.wrapping_mul(bv))
+        d2[j] = d2[j].wrapping_add(a2.wrapping_mul(bv))
+        d3[j] = d3[j].wrapping_add(a3.wrapping_mul(bv))
+    }
+}
+
+priv fn i32_gemm_byte_rhs_cols(
+    col_start: u64,
+    cols: u64,
+    m: u64,
+    n: u64,
+    k: u64,
+    a: [i32],
+    b: [u8],
+    b_signed: bool,
+    mut c_chunk: [i32],
+) {
+    // Only used when m == 1 (c_chunk covers c[col_start..col_start+cols]).
+    let tile_k: u64 = 64u64
+    let tile_n: u64 = 128u64
+    let _ = m
+    let p0: u64 = 0u64
+    while p0 < k {
+        let p_end = if p0 + tile_k < k { p0 + tile_k } else { k }
+        let lj0: u64 = 0u64
+        while lj0 < cols {
+            let lj_end = if lj0 + tile_n < cols { lj0 + tile_n } else { cols }
+            let len_j = lj_end - lj0
+            let gj0 = col_start + lj0
+            let p = p0
+            if b_signed {
+                while p + 8u64 <= p_end {
+                    mac_i32_row8_i8(
+                        mut c_chunk[lj0..lj_end],
+                        b[(p * n + gj0)..(p * n + gj0 + len_j)], a[p],
+                        b[((p + 1u64) * n + gj0)..((p + 1u64) * n + gj0 + len_j)], a[p + 1u64],
+                        b[((p + 2u64) * n + gj0)..((p + 2u64) * n + gj0 + len_j)], a[p + 2u64],
+                        b[((p + 3u64) * n + gj0)..((p + 3u64) * n + gj0 + len_j)], a[p + 3u64],
+                        b[((p + 4u64) * n + gj0)..((p + 4u64) * n + gj0 + len_j)], a[p + 4u64],
+                        b[((p + 5u64) * n + gj0)..((p + 5u64) * n + gj0 + len_j)], a[p + 5u64],
+                        b[((p + 6u64) * n + gj0)..((p + 6u64) * n + gj0 + len_j)], a[p + 6u64],
+                        b[((p + 7u64) * n + gj0)..((p + 7u64) * n + gj0 + len_j)], a[p + 7u64],
+                    )
+                    p += 8u64
+                }
+                while p < p_end {
+                    mac_i32_row_i8(mut c_chunk[lj0..lj_end], b[(p * n + gj0)..(p * n + gj0 + len_j)], a[p])
+                    p += 1u64
+                }
+            } else {
+                while p < p_end {
+                    mac_i32_row_u8(mut c_chunk[lj0..lj_end], b[(p * n + gj0)..(p * n + gj0 + len_j)], a[p])
+                    p += 1u64
+                }
+            }
+            lj0 = lj_end
+        }
+        p0 = p_end
+    }
+}
+
 priv fn i32_gemm_byte_rhs_slice(
     row_start: u64,
     rows: u64,
@@ -222,6 +298,18 @@ priv fn i32_gemm_byte_rhs_slice(
 ) {
     let tile_k: u64 = 64u64
     let tile_n: u64 = 128u64
+    let t0: Vec<i32> = Vec.with_capacity(tile_n)
+    let t1: Vec<i32> = Vec.with_capacity(tile_n)
+    let t2: Vec<i32> = Vec.with_capacity(tile_n)
+    let t3: Vec<i32> = Vec.with_capacity(tile_n)
+    if b_signed && rows >= 4u64 {
+        for _ in 0u64..tile_n {
+            t0.push(0i32)
+            t1.push(0i32)
+            t2.push(0i32)
+            t3.push(0i32)
+        }
+    }
     let p0: u64 = 0u64
     while p0 < k {
         let p_end = if p0 + tile_k < k { p0 + tile_k } else { k }
@@ -229,7 +317,43 @@ priv fn i32_gemm_byte_rhs_slice(
         while j0 < n {
             let j_end = if j0 + tile_n < n { j0 + tile_n } else { n }
             let len_j = j_end - j0
-            for li in 0u64..rows {
+            let li: u64 = 0u64
+            if b_signed {
+                // 4-row L1-blocked pass: reuses each B tile row 4x in registers/L1.
+                while li + 4u64 <= rows {
+                    let ar0 = (row_start + li) * k
+                    let ar1 = (row_start + li + 1u64) * k
+                    let ar2 = (row_start + li + 2u64) * k
+                    let ar3 = (row_start + li + 3u64) * k
+                    let c0_off = li * n + j0
+                    let c1_off = (li + 1u64) * n + j0
+                    let c2_off = (li + 2u64) * n + j0
+                    let c3_off = (li + 3u64) * n + j0
+                    for j in 0u64..len_j {
+                        t0[j] = c[c0_off + j]
+                        t1[j] = c[c1_off + j]
+                        t2[j] = c[c2_off + j]
+                        t3[j] = c[c3_off + j]
+                    }
+                    for p in p0..p_end {
+                        mac_i32_4rows_i8(
+                            mut t0.slice_mut(0u64, len_j), a[ar0 + p],
+                            mut t1.slice_mut(0u64, len_j), a[ar1 + p],
+                            mut t2.slice_mut(0u64, len_j), a[ar2 + p],
+                            mut t3.slice_mut(0u64, len_j), a[ar3 + p],
+                            b[(p * n + j0)..(p * n + j0 + len_j)],
+                        )
+                    }
+                    for j in 0u64..len_j {
+                        c[c0_off + j] = t0[j]
+                        c[c1_off + j] = t1[j]
+                        c[c2_off + j] = t2[j]
+                        c[c3_off + j] = t3[j]
+                    }
+                    li += 4u64
+                }
+            }
+            while li < rows {
                 let a_row = (row_start + li) * k
                 let c_s = li * n + j0
                 let c_e = li * n + j_end
@@ -259,6 +383,7 @@ priv fn i32_gemm_byte_rhs_slice(
                         p += 1u64
                     }
                 }
+                li += 1u64
             }
             j0 = j_end
         }
@@ -341,7 +466,16 @@ priv layer SeqIntGemm: IntGemm {
 priv layer ParIntGemm: IntGemm needs { std.tasks.Tasks } {
     fn byte_rhs(m: u64, n: u64, k: u64, a: [i32], b: [u8], b_signed: bool, mut c: [i32]) {
         let w = std.tasks.Tasks.width()
-        if w > 1u64 && m >= 4u64 && m * n * k >= 2_000_000u64 {
+        if w > 1u64 && m == 1u64 && n >= 256u64 && k >= 64u64 && n * k >= 131_072u64 {
+            let chunk_cols = (n + w - 1u64) / w
+            std.tasks.par_for_chunks_mut(mut c[0u64..n], chunk_cols) { ci, mut c_chunk =>
+                let col_start = ci * chunk_cols
+                let cols_here = c_chunk.len()
+                i32_gemm_byte_rhs_cols(col_start, cols_here, m, n, k, a, b, b_signed, mut c_chunk)
+            }
+            return
+        }
+        if w > 1u64 && m >= 4u64 && m * n * k >= 1_000_000u64 {
             let chunk_rows = (m + w - 1u64) / w
             let chunk_elems = chunk_rows * n
             std.tasks.par_for_chunks_mut(mut c, chunk_elems) { ci, mut c_chunk =>

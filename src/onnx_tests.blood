@@ -345,3 +345,59 @@ test "DynamicQuantizeLinear, DequantizeLinear, MatMulInteger, ConvInteger, and D
     assert outs[3].shape == [1u64, 1u64, 1u64, 1u64]
     assert outs[3].f32s[0] > 0.0f32 && outs[3].f32s[0] < 1.0f32
 }
+
+test "ParBlas M=1 GEMV, 4-row MatMulInteger, run_owned_parallel, and slot freeing match FastBlas" {
+    provide { std.tasks.PoolTasks } {
+        let k: u64 = 128u64
+        let n: u64 = 512u64
+        let a_vals: Vec<f32> = Vec.with_capacity(k)
+        for i in 0u64..k { a_vals.push(((i % 11u64).to_f32() - 5.0f32) * 0.1f32) }
+        let b_nn: Vec<f32> = Vec.with_capacity(k * n)
+        for i in 0u64..(k * n) { b_nn.push(((i % 13u64).to_f32() - 6.0f32) * 0.05f32) }
+        let b_nt: Vec<f32> = Vec.with_capacity(n * k)
+        for i in 0u64..(n * k) { b_nt.push(((i % 17u64).to_f32() - 8.0f32) * 0.05f32) }
+
+        let a6_u8: Vec<u8> = Vec.with_capacity(6u64 * k)
+        for i in 0u64..(6u64 * k) { a6_u8.push((i % 200u64).to_u8()) }
+        let b_i8: Vec<u8> = Vec.with_capacity(k * 256u64)
+        for i in 0u64..(k * 256u64) { b_i8.push((((i % 19u64).to_i64() - 9i64) & 0xFFi64).to_u8()) }
+
+        let inits: Map<str, Tensor> = Map.new()
+        inits.insert("B_nn", Tensor.from_f32([k, n], move b_nn))
+        inits.insert("B_nt", Tensor.from_f32([n, k], move b_nt))
+        inits.insert("B_i8", Tensor.from_i8([k, 256u64], move b_i8))
+        inits.insert("azp", Tensor.from_u8([], [10u8]))
+        inits.insert("bzp", Tensor.from_i8([], [0u8]))
+
+        let g = Graph {
+            name: "par_gemv_and_4row_int",
+            inputs: ["x", "q6"],
+            outputs: ["y_nn", "y_nt", "y_i8"],
+            initializers: move inits,
+            nodes: [
+                Node { inputs: ["x", "B_nn"], outputs: ["mid_nn"], op_type: "MatMul" },
+                Node { inputs: ["mid_nn"], outputs: ["y_nn"], op_type: "Relu" },
+                Node {
+                    inputs: ["x", "B_nt"],
+                    outputs: ["y_nt"],
+                    op_type: "Gemm",
+                    attrs: [Attr { name: "transB", i: .Some(1i64) }],
+                },
+                Node { inputs: ["q6", "B_i8", "azp", "bzp"], outputs: ["y_i8"], op_type: "MatMulInteger" },
+            ],
+        }
+        let c = compile_graph(g)?
+        let x_t = Tensor.from_f32([1u64, k], move a_vals)
+        let q6_t = Tensor.from_u8([6u64, k], move a6_u8)
+
+        let seq_outs = c.run_fast([("x", x_t.clone()), ("q6", q6_t.clone())])?
+        let par_outs = c.run_owned_parallel([("x", move x_t), ("q6", move q6_t)])?
+
+        assert seq_outs.len() == 3u64 && par_outs.len() == 3u64
+        for i in 0u64..n {
+            assert approx_eq(seq_outs[0].f32s[i], par_outs[0].f32s[i], 1e-4f32)
+            assert approx_eq(seq_outs[1].f32s[i], par_outs[1].f32s[i], 1e-4f32)
+        }
+        assert seq_outs[2].i64s == par_outs[2].i64s
+    }
+}

@@ -1,0 +1,491 @@
+/// Compact flat binary cache format (`BONG` v1) for `CompiledGraph`.
+/// Preserves pre-packed INT8 weights and column sums so cold restarts skip ONNX protobuf
+/// parsing, graph lowering, and compile-time weight transposition.
+namespace onnx
+
+priv const CACHE_MAGIC_0: u8 = 'B'
+priv const CACHE_MAGIC_1: u8 = 'O'
+priv const CACHE_MAGIC_2: u8 = 'N'
+priv const CACHE_MAGIC_3: u8 = 'G'
+priv const CACHE_VERSION: u32 = 1u32
+
+@derive(Copy)
+priv struct BinCursor {
+    pos: u64,
+}
+
+priv fn BinCursor.need(c: BinCursor, data: [u8], n: u64) fails { Error } {
+    if n > data.len() || c.pos > data.len() - n {
+        fail Error.DecodeFailed { message: "truncated CompiledGraph cache at offset ${c.pos}" }
+    }
+}
+
+priv fn BinCursor.read_u8(mut c: BinCursor, data: [u8]) -> u8 fails { Error } {
+    c.need(data, 1u64)?
+    let v = data[c.pos]
+    c.pos += 1u64
+    v
+}
+
+priv fn BinCursor.read_u32(mut c: BinCursor, data: [u8]) -> u32 fails { Error } {
+    c.need(data, 4u64)?
+    let v = read_le_u32(data, c.pos)
+    c.pos += 4u64
+    v
+}
+
+priv fn BinCursor.read_i32(mut c: BinCursor, data: [u8]) -> i32 fails { Error } {
+    c.read_u32(data)?.to_i32()
+}
+
+priv fn BinCursor.read_u64(mut c: BinCursor, data: [u8]) -> u64 fails { Error } {
+    c.need(data, 8u64)?
+    let v = read_le_u64(data, c.pos)
+    c.pos += 8u64
+    v
+}
+
+priv fn BinCursor.read_i64(mut c: BinCursor, data: [u8]) -> i64 fails { Error } {
+    c.read_u64(data)?.to_i64()
+}
+
+priv fn BinCursor.read_f32(mut c: BinCursor, data: [u8]) -> f32 fails { Error } {
+    std.f32.from_bits(c.read_u32(data)?)
+}
+
+priv fn BinCursor.read_str(mut c: BinCursor, data: [u8]) -> str fails { Error } {
+    let n = c.read_u64(data)?
+    c.need(data, n)?
+    let s = match (try std.text.from_utf8_slice(data[c.pos..(c.pos + n)])) {
+        .Ok(v) => v,
+        .Err(_) => fail Error.DecodeFailed { message: "invalid UTF-8 string in CompiledGraph cache" },
+    }
+    c.pos += n
+    s
+}
+
+priv fn BinCursor.read_u64_vec(mut c: BinCursor, data: [u8]) -> Vec<u64> fails { Error } {
+    let n = c.read_u64(data)?
+    c.need(data, n * 8u64)?
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(c.read_u64(data)?) }
+    out
+}
+
+priv fn BinCursor.read_i64_vec(mut c: BinCursor, data: [u8]) -> Vec<i64> fails { Error } {
+    let n = c.read_u64(data)?
+    c.need(data, n * 8u64)?
+    let out: Vec<i64> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(c.read_i64(data)?) }
+    out
+}
+
+priv fn BinCursor.read_i32_vec(mut c: BinCursor, data: [u8]) -> Vec<i32> fails { Error } {
+    let n = c.read_u64(data)?
+    c.need(data, n * 4u64)?
+    let out: Vec<i32> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(c.read_i32(data)?) }
+    out
+}
+
+priv fn write_u64_vec(mut b: std.bytes.Bytes, xs: [u64]) {
+    b.push_u64_le(xs.len())
+    for v in xs { b.push_u64_le(v) }
+}
+
+priv fn write_i64_vec(mut b: std.bytes.Bytes, xs: [i64]) {
+    b.push_u64_le(xs.len())
+    for v in xs { b.push_u64_le(v.to_u64()) }
+}
+
+priv fn write_i32_vec(mut b: std.bytes.Bytes, xs: [i32]) {
+    b.push_u64_le(xs.len())
+    for v in xs { b.push_u32_le(v.to_u32()) }
+}
+
+priv fn write_str(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    b.push_u64_le(raw.len())
+    b.push_bytes(raw.view_of())
+}
+
+priv fn write_tensor(mut b: std.bytes.Bytes, t: Tensor) {
+    write_u64_vec(mut b, t.shape.view_of())
+    b.push_byte(if t.is_int { 1u8 } else { 0u8 })
+    b.push_u32_le(t.dtype.to_u32())
+    b.push_u64_le(t.f32s.len())
+    for v in t.f32s { b.push_u32_le(std.f32.to_bits(v)) }
+    b.push_u64_le(t.i64s.len())
+    for v in t.i64s { b.push_u64_le(v.to_u64()) }
+    b.push_u64_le(t.u8s.len())
+    if !t.u8s.is_empty() {
+        b.push_bytes(t.u8s.view_of())
+    }
+}
+
+priv fn read_tensor(mut c: BinCursor, data: [u8]) -> Tensor fails { Error } {
+    let shape = c.read_u64_vec(data)?
+    let is_int = c.read_u8(data)? != 0u8
+    let dtype = c.read_i32(data)?
+    let n_f32 = c.read_u64(data)?
+    c.need(data, n_f32 * 4u64)?
+    let f32s: Vec<f32> = Vec.with_capacity(n_f32)
+    for _ in 0u64..n_f32 { f32s.push(c.read_f32(data)?) }
+    let n_i64 = c.read_u64(data)?
+    c.need(data, n_i64 * 8u64)?
+    let i64s: Vec<i64> = Vec.with_capacity(n_i64)
+    for _ in 0u64..n_i64 { i64s.push(c.read_i64(data)?) }
+    let n_u8 = c.read_u64(data)?
+    c.need(data, n_u8)?
+    let u8s: Vec<u8> = if n_u8 > 0u64 {
+        let copy = std.bytes.Bytes.with_capacity(n_u8)
+        copy.push_bytes(data[c.pos..(c.pos + n_u8)])
+        c.pos += n_u8
+        std.bytes.Bytes.into_vec(move copy)
+    } else {
+        []
+    }
+    Tensor { shape: move shape, is_int, dtype, f32s: move f32s, i64s: move i64s, u8s: move u8s }
+}
+
+priv fn write_op(mut b: std.bytes.Bytes, op: CompiledOp) {
+    match op {
+        .Constant { value } => { b.push_byte(0u8); write_tensor(mut b, value) }
+        .ConstantOfShape { fill_int, fill_f32, fill_i64 } => {
+            b.push_byte(1u8)
+            b.push_byte(if fill_int { 1u8 } else { 0u8 })
+            b.push_u32_le(std.f32.to_bits(fill_f32))
+            b.push_u64_le(fill_i64.to_u64())
+        }
+        .Identity => b.push_byte(2u8)
+        .Cast { to } => { b.push_byte(3u8); b.push_u32_le(to.to_u32()) }
+        .Shape { start, end_opt } => {
+            b.push_byte(4u8)
+            b.push_u64_le(start.to_u64())
+            match end_opt {
+                .Some(e) => { b.push_byte(1u8); b.push_u64_le(e.to_u64()) }
+                .None => b.push_byte(0u8)
+            }
+        }
+        .Equal => b.push_byte(5u8)
+        .Less => b.push_byte(6u8)
+        .LessOrEqual => b.push_byte(7u8)
+        .Greater => b.push_byte(8u8)
+        .GreaterOrEqual => b.push_byte(9u8)
+        .And => b.push_byte(10u8)
+        .Not => b.push_byte(11u8)
+        .Where => b.push_byte(12u8)
+        .Range => b.push_byte(13u8)
+        .Expand => b.push_byte(14u8)
+        .Tile => b.push_byte(15u8)
+        .Reshape { allowzero } => { b.push_byte(16u8); b.push_u64_le(allowzero.to_u64()) }
+        .Transpose { perm } => { b.push_byte(17u8); write_u64_vec(mut b, perm.view_of()) }
+        .Slice => b.push_byte(18u8)
+        .Concat { axis } => { b.push_byte(19u8); b.push_u64_le(axis.to_u64()) }
+        .Split { axis } => { b.push_byte(20u8); b.push_u64_le(axis.to_u64()) }
+        .Gather { axis } => { b.push_byte(21u8); b.push_u64_le(axis.to_u64()) }
+        .Unsqueeze { axes } => { b.push_byte(22u8); write_i64_vec(mut b, axes.view_of()) }
+        .Squeeze { axes } => { b.push_byte(23u8); write_i64_vec(mut b, axes.view_of()) }
+        .Pad { mode } => { b.push_byte(24u8); b.push_byte(mode) }
+        .Conv1d { stride, pad_l, pad_r, dilation, group } => {
+            b.push_byte(25u8)
+            b.push_u64_le(stride); b.push_u64_le(pad_l); b.push_u64_le(pad_r)
+            b.push_u64_le(dilation); b.push_u64_le(group)
+        }
+        .ConvTranspose1d { stride, pad_l, pad_r, dilation, group, output_padding } => {
+            b.push_byte(26u8)
+            b.push_u64_le(stride); b.push_u64_le(pad_l); b.push_u64_le(pad_r)
+            b.push_u64_le(dilation); b.push_u64_le(group); b.push_u64_le(output_padding)
+        }
+        .MatMul => b.push_byte(27u8)
+        .Gemm { alpha, beta, trans_a, trans_b } => {
+            b.push_byte(28u8)
+            b.push_u32_le(std.f32.to_bits(alpha))
+            b.push_u32_le(std.f32.to_bits(beta))
+            b.push_byte(if trans_a { 1u8 } else { 0u8 })
+            b.push_byte(if trans_b { 1u8 } else { 0u8 })
+        }
+        .Add => b.push_byte(29u8)
+        .Sub => b.push_byte(30u8)
+        .Mul => b.push_byte(31u8)
+        .Div => b.push_byte(32u8)
+        .Pow => b.push_byte(33u8)
+        .Neg => b.push_byte(34u8)
+        .Sqrt => b.push_byte(35u8)
+        .Reciprocal => b.push_byte(36u8)
+        .Sin => b.push_byte(37u8)
+        .Cos => b.push_byte(38u8)
+        .Exp => b.push_byte(39u8)
+        .Erf => b.push_byte(40u8)
+        .Relu => b.push_byte(41u8)
+        .Elu { alpha } => { b.push_byte(42u8); b.push_u32_le(std.f32.to_bits(alpha)) }
+        .Sigmoid => b.push_byte(43u8)
+        .Tanh => b.push_byte(44u8)
+        .LayerNorm { axis, eps } => { b.push_byte(45u8); b.push_u64_le(axis.to_u64()); b.push_u32_le(std.f32.to_bits(eps)) }
+        .Softmax { axis } => { b.push_byte(46u8); b.push_u64_le(axis.to_u64()) }
+        .ReduceMean { axes, keepdims } => { b.push_byte(47u8); write_i64_vec(mut b, axes.view_of()); b.push_byte(if keepdims { 1u8 } else { 0u8 }) }
+        .ReduceSum { axes, keepdims } => { b.push_byte(48u8); write_i64_vec(mut b, axes.view_of()); b.push_byte(if keepdims { 1u8 } else { 0u8 }) }
+        .DynamicQuantizeLinear => b.push_byte(49u8)
+        .DequantizeLinear { axis } => { b.push_byte(50u8); b.push_u64_le(axis.to_u64()) }
+        .MatMulInteger => b.push_byte(51u8)
+        .MatMulIntegerPacked { col_sums, k, n } => {
+            b.push_byte(52u8)
+            b.push_u64_le(k); b.push_u64_le(n)
+            write_i32_vec(mut b, col_sums.view_of())
+        }
+        .MatMulIntegerPackedF32 { col_sums, k, n } => {
+            b.push_byte(55u8)
+            b.push_u64_le(k); b.push_u64_le(n)
+            write_i32_vec(mut b, col_sums.view_of())
+        }
+        .ConvInteger { strides, pads, dilations, group, w_row_sums } => {
+            b.push_byte(53u8)
+            write_u64_vec(mut b, strides.view_of())
+            write_u64_vec(mut b, pads.view_of())
+            write_u64_vec(mut b, dilations.view_of())
+            b.push_u64_le(group)
+            write_i32_vec(mut b, w_row_sums.view_of())
+        }
+        .DynamicQuantizeLSTM { hidden_size, w_col_sums, r_col_sums } => {
+            b.push_byte(54u8)
+            b.push_u64_le(hidden_size)
+            write_i32_vec(mut b, w_col_sums.view_of())
+            write_i32_vec(mut b, r_col_sums.view_of())
+        }
+    }
+}
+
+priv fn read_op(mut c: BinCursor, data: [u8]) -> CompiledOp fails { Error } {
+    let tag = c.read_u8(data)?
+    match tag {
+        0u8 => CompiledOp.Constant { value: read_tensor(mut c, data)? }
+        1u8 => {
+            let fill_int = c.read_u8(data)? != 0u8
+            let fill_f32 = c.read_f32(data)?
+            let fill_i64 = c.read_i64(data)?
+            CompiledOp.ConstantOfShape { fill_int, fill_f32, fill_i64 }
+        }
+        2u8 => CompiledOp.Identity
+        3u8 => CompiledOp.Cast { to: c.read_i32(data)? }
+        4u8 => {
+            let start = c.read_i64(data)?
+            let has_end = c.read_u8(data)? != 0u8
+            let end_opt: Option<i64> = if has_end { .Some(c.read_i64(data)?) } else { .None }
+            CompiledOp.Shape { start, end_opt }
+        }
+        5u8 => CompiledOp.Equal
+        6u8 => CompiledOp.Less
+        7u8 => CompiledOp.LessOrEqual
+        8u8 => CompiledOp.Greater
+        9u8 => CompiledOp.GreaterOrEqual
+        10u8 => CompiledOp.And
+        11u8 => CompiledOp.Not
+        12u8 => CompiledOp.Where
+        13u8 => CompiledOp.Range
+        14u8 => CompiledOp.Expand
+        15u8 => CompiledOp.Tile
+        16u8 => CompiledOp.Reshape { allowzero: c.read_i64(data)? }
+        17u8 => CompiledOp.Transpose { perm: c.read_u64_vec(data)? }
+        18u8 => CompiledOp.Slice
+        19u8 => CompiledOp.Concat { axis: c.read_i64(data)? }
+        20u8 => CompiledOp.Split { axis: c.read_i64(data)? }
+        21u8 => CompiledOp.Gather { axis: c.read_i64(data)? }
+        22u8 => CompiledOp.Unsqueeze { axes: c.read_i64_vec(data)? }
+        23u8 => CompiledOp.Squeeze { axes: c.read_i64_vec(data)? }
+        24u8 => CompiledOp.Pad { mode: c.read_u8(data)? }
+        25u8 => {
+            let stride = c.read_u64(data)?
+            let pad_l = c.read_u64(data)?
+            let pad_r = c.read_u64(data)?
+            let dilation = c.read_u64(data)?
+            let group = c.read_u64(data)?
+            CompiledOp.Conv1d { stride, pad_l, pad_r, dilation, group }
+        }
+        26u8 => {
+            let stride = c.read_u64(data)?
+            let pad_l = c.read_u64(data)?
+            let pad_r = c.read_u64(data)?
+            let dilation = c.read_u64(data)?
+            let group = c.read_u64(data)?
+            let output_padding = c.read_u64(data)?
+            CompiledOp.ConvTranspose1d { stride, pad_l, pad_r, dilation, group, output_padding }
+        }
+        27u8 => CompiledOp.MatMul
+        28u8 => {
+            let alpha = c.read_f32(data)?
+            let beta = c.read_f32(data)?
+            let trans_a = c.read_u8(data)? != 0u8
+            let trans_b = c.read_u8(data)? != 0u8
+            CompiledOp.Gemm { alpha, beta, trans_a, trans_b }
+        }
+        29u8 => CompiledOp.Add
+        30u8 => CompiledOp.Sub
+        31u8 => CompiledOp.Mul
+        32u8 => CompiledOp.Div
+        33u8 => CompiledOp.Pow
+        34u8 => CompiledOp.Neg
+        35u8 => CompiledOp.Sqrt
+        36u8 => CompiledOp.Reciprocal
+        37u8 => CompiledOp.Sin
+        38u8 => CompiledOp.Cos
+        39u8 => CompiledOp.Exp
+        40u8 => CompiledOp.Erf
+        41u8 => CompiledOp.Relu
+        42u8 => CompiledOp.Elu { alpha: c.read_f32(data)? }
+        43u8 => CompiledOp.Sigmoid
+        44u8 => CompiledOp.Tanh
+        45u8 => {
+            let axis = c.read_i64(data)?
+            let eps = c.read_f32(data)?
+            CompiledOp.LayerNorm { axis, eps }
+        }
+        46u8 => CompiledOp.Softmax { axis: c.read_i64(data)? }
+        47u8 => {
+            let axes = c.read_i64_vec(data)?
+            let keepdims = c.read_u8(data)? != 0u8
+            CompiledOp.ReduceMean { axes: move axes, keepdims }
+        }
+        48u8 => {
+            let axes = c.read_i64_vec(data)?
+            let keepdims = c.read_u8(data)? != 0u8
+            CompiledOp.ReduceSum { axes: move axes, keepdims }
+        }
+        49u8 => CompiledOp.DynamicQuantizeLinear
+        50u8 => CompiledOp.DequantizeLinear { axis: c.read_i64(data)? }
+        51u8 => CompiledOp.MatMulInteger
+        52u8 => {
+            let k = c.read_u64(data)?
+            let n = c.read_u64(data)?
+            let col_sums = c.read_i32_vec(data)?
+            CompiledOp.MatMulIntegerPacked { col_sums: move col_sums, k, n }
+        }
+        53u8 => {
+            let strides = c.read_u64_vec(data)?
+            let pads = c.read_u64_vec(data)?
+            let dilations = c.read_u64_vec(data)?
+            let group = c.read_u64(data)?
+            let w_row_sums = c.read_i32_vec(data)?
+            CompiledOp.ConvInteger { strides: move strides, pads: move pads, dilations: move dilations, group, w_row_sums: move w_row_sums }
+        }
+        54u8 => {
+            let hidden_size = c.read_u64(data)?
+            let w_col_sums = c.read_i32_vec(data)?
+            let r_col_sums = c.read_i32_vec(data)?
+            CompiledOp.DynamicQuantizeLSTM { hidden_size, w_col_sums: move w_col_sums, r_col_sums: move r_col_sums }
+        }
+        55u8 => {
+            let k = c.read_u64(data)?
+            let n = c.read_u64(data)?
+            let col_sums = c.read_i32_vec(data)?
+            CompiledOp.MatMulIntegerPackedF32 { col_sums: move col_sums, k, n }
+        }
+        _ => fail Error.DecodeFailed { message: "unknown CompiledOp tag ${tag} in cache" }
+    }
+}
+
+/// Serializes a compiled graph (including pre-packed INT8 weights and column sums) into a flat binary cache.
+pub fn CompiledGraph.to_bytes(graph: CompiledGraph) -> Vec<u8> {
+    let est: u64 = 1024u64
+    for i in 0u64..graph.constants.len() {
+        if graph.constants[i] is .Some(t) {
+            est += t.u8s.len() + t.f32s.len() * 4u64 + t.i64s.len() * 8u64 + 64u64
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(est)
+    b.push_byte(CACHE_MAGIC_0)
+    b.push_byte(CACHE_MAGIC_1)
+    b.push_byte(CACHE_MAGIC_2)
+    b.push_byte(CACHE_MAGIC_3)
+    b.push_u32_le(CACHE_VERSION)
+    b.push_u64_le(graph.num_slots)
+
+    let in_keys: Vec<str> = Vec.with_capacity(graph.input_slots.len())
+    for kv in graph.input_slots.keys_view() { in_keys.push(kv.clone()) }
+    b.push_u64_le(in_keys.len())
+    for k in in_keys {
+        if graph.input_slots.lookup(k) is .Some(sid) {
+            write_str(mut b, k)
+            b.push_u64_le(sid)
+        }
+    }
+
+    write_u64_vec(mut b, graph.output_slots.view_of())
+
+    let const_count: u64 = 0u64
+    for i in 0u64..graph.constants.len() {
+        if graph.constants[i] is .Some(_) { const_count += 1u64 }
+    }
+    b.push_u64_le(const_count)
+    for sid in 0u64..graph.constants.len() {
+        if graph.constants[sid] is .Some(t) {
+            b.push_u64_le(sid)
+            write_tensor(mut b, t)
+        }
+    }
+
+    b.push_u64_le(graph.nodes.len())
+    for i in 0u64..graph.nodes.len() {
+        let nd = graph.nodes[i]
+        write_op(mut b, nd.op)
+        write_u64_vec(mut b, nd.inputs.view_of())
+        write_u64_vec(mut b, nd.outputs.view_of())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Loads a pre-compiled `CompiledGraph` from bytes produced by `CompiledGraph.to_bytes`.
+pub fn CompiledGraph.from_bytes(data: [u8]) -> CompiledGraph fails { Error } {
+    let c = BinCursor { pos: 0u64 }
+    if c.read_u8(data)? != CACHE_MAGIC_0
+        || c.read_u8(data)? != CACHE_MAGIC_1
+        || c.read_u8(data)? != CACHE_MAGIC_2
+        || c.read_u8(data)? != CACHE_MAGIC_3 {
+        fail Error.DecodeFailed { message: "invalid CompiledGraph cache magic" }
+    }
+    let ver = c.read_u32(data)?
+    if ver != CACHE_VERSION {
+        fail Error.DecodeFailed { message: "unsupported CompiledGraph cache version ${ver}" }
+    }
+    let num_slots = c.read_u64(data)?
+
+    let n_inputs = c.read_u64(data)?
+    let input_slots: Map<str, u64> = Map.new()
+    for _ in 0u64..n_inputs {
+        let nm = c.read_str(data)?
+        let sid = c.read_u64(data)?
+        input_slots.insert(nm, sid)
+    }
+
+    let output_slots = c.read_u64_vec(data)?
+
+    let constants: Vec<Option<Tensor>> = Vec.with_capacity(num_slots)
+    for _ in 0u64..num_slots { constants.push(.None) }
+    let n_consts = c.read_u64(data)?
+    for _ in 0u64..n_consts {
+        let sid = c.read_u64(data)?
+        let t = read_tensor(mut c, data)?
+        if sid >= num_slots {
+            fail Error.DecodeFailed { message: "constant slot ${sid} out of range (${num_slots})" }
+        }
+        constants[sid] = .Some(move t)
+    }
+
+    let n_nodes = c.read_u64(data)?
+    let nodes: Vec<CompiledNode> = Vec.with_capacity(n_nodes)
+    for _ in 0u64..n_nodes {
+        let op = read_op(mut c, data)?
+        let ins = c.read_u64_vec(data)?
+        let outs = c.read_u64_vec(data)?
+        nodes.push(CompiledNode { op: move op, inputs: move ins, outputs: move outs })
+    }
+
+    let free_after = compute_free_after(nodes.view_of(), num_slots, output_slots.view_of(), constants.view_of())
+    CompiledGraph {
+        num_slots,
+        input_slots: move input_slots,
+        output_slots: move output_slots,
+        constants: move constants,
+        nodes: move nodes,
+        free_after: move free_after,
+    }
+}

@@ -56,8 +56,10 @@ priv enum CompiledOp {
     DynamicQuantizeLinear
     DequantizeLinear { axis: i64 }
     MatMulInteger
-    ConvInteger { strides: Vec<u64>, pads: Vec<u64>, dilations: Vec<u64>, group: u64 }
-    DynamicQuantizeLSTM { hidden_size: u64 }
+    MatMulIntegerPacked { col_sums: Vec<i32>, k: u64, n: u64 }
+    MatMulIntegerPackedF32 { col_sums: Vec<i32>, k: u64, n: u64 }
+    ConvInteger { strides: Vec<u64>, pads: Vec<u64>, dilations: Vec<u64>, group: u64, w_row_sums: Vec<i32> }
+    DynamicQuantizeLSTM { hidden_size: u64, w_col_sums: Vec<i32>, r_col_sums: Vec<i32> }
 }
 
 priv struct CompiledNode {
@@ -418,9 +420,9 @@ priv fn compile_graph_direct(move graph: Graph, extra_inputs: Vec<str>) -> Compi
             let dilations: Vec<u64> = Vec.with_capacity(dl_i64.len())
             for v in dl_i64 { dilations.push(v.to_u64()) }
             let group = find_attr_i(attrs, "group", 1i64).to_u64()
-            CompiledOp.ConvInteger { strides: move strides, pads: move pads, dilations: move dilations, group }
+            CompiledOp.ConvInteger { strides: move strides, pads: move pads, dilations: move dilations, group, w_row_sums: [] }
         } else if n.op_type == "DynamicQuantizeLSTM" {
-            CompiledOp.DynamicQuantizeLSTM { hidden_size: find_attr_i(attrs, "hidden_size", 0i64).to_u64() }
+            CompiledOp.DynamicQuantizeLSTM { hidden_size: find_attr_i(attrs, "hidden_size", 0i64).to_u64(), w_col_sums: [], r_col_sums: [] }
         } else {
             fail Error.CompileFailed { message: "unsupported ONNX op: ${n.op_type}" }
         }
@@ -467,8 +469,34 @@ priv fn compile_graph_direct(move graph: Graph, extra_inputs: Vec<str>) -> Compi
         }
     }
 
-    // Compute per-node slot-liveness release schedule so dead intermediate tensors
-    // are freed immediately instead of accumulating across deep graphs.
+    let is_output: Vec<bool> = Vec.with_capacity(num_slots)
+    for _ in 0u64..num_slots { is_output.push(false) }
+    for sid in output_slots {
+        if sid < num_slots { is_output[sid] = true }
+    }
+
+    // Pre-pack constant INT8 weights in-place for SIMD `u8x32.usdot` GEMM (zero extra weight RAM).
+    pack_quantized_weights(mut live_nodes, mut constants, is_output.view_of())
+    live_nodes = fuse_matmul_cast_mul(move live_nodes, num_slots, is_output.view_of(), constants.view_of())
+
+    let free_after = compute_free_after(live_nodes.view_of(), num_slots, output_slots.view_of(), constants.view_of())
+
+    CompiledGraph {
+        num_slots,
+        input_slots: move input_slots,
+        output_slots: move output_slots,
+        constants: move constants,
+        nodes: move live_nodes,
+        free_after: move free_after,
+    }
+}
+
+priv fn compute_free_after(
+    live_nodes: [CompiledNode],
+    num_slots: u64,
+    output_slots: [u64],
+    constants: [Option<Tensor>],
+) -> Vec<Vec<u64>> {
     let n_nodes = live_nodes.len()
     let is_output: Vec<bool> = Vec.with_capacity(num_slots)
     let last_use: Vec<i64> = Vec.with_capacity(num_slots)
@@ -509,18 +537,569 @@ priv fn compile_graph_direct(move graph: Graph, extra_inputs: Vec<str>) -> Compi
         if lu >= 0i64 {
             free_after[lu.to_u64()].push(sid)
         } else if pa >= 0i64 {
-            // Unused intermediate output: release immediately after producer.
             free_after[pa.to_u64()].push(sid)
         }
     }
+    free_after
+}
 
+/// Transposes an INT8 `[k, n]` matrix into `[n, k]` using 64x64 L1-blocked tiles
+/// and computes per-column sums `col_sums[n]`.
+priv fn transpose_i8_and_sum_cols(src: [u8], k: u64, n: u64) -> (Vec<u8>, Vec<i32>) {
+    let dst: Vec<u8> = Vec.filled(n * k, 0u8)
+    let col_sums: Vec<i32> = Vec.filled(n, 0i32)
+    let tile: u64 = 64u64
+    let p0: u64 = 0u64
+    while p0 < k {
+        let p_end = if p0 + tile < k { p0 + tile } else { k }
+        let j0: u64 = 0u64
+        while j0 < n {
+            let j_end = if j0 + tile < n { j0 + tile } else { n }
+            for p in p0..p_end {
+                let s_row = p * n
+                for j in j0..j_end {
+                    let b = src[s_row + j]
+                    dst[j * k + p] = b
+                    col_sums[j] += b.to_i8().to_i32()
+                }
+            }
+            j0 = j_end
+        }
+        p0 = p_end
+    }
+    (move dst, move col_sums)
+}
+
+/// Fuses `MatMulIntegerPacked -> Cast(FLOAT)` and `MatMulIntegerPacked -> Cast(FLOAT) -> Mul(scale)`
+/// into a single `MatMulIntegerPackedF32` node, eliminating the intermediate `i64` tensor allocation
+/// and both scalar elementwise passes.
+priv fn fuse_matmul_cast_mul(
+    move nodes: Vec<CompiledNode>,
+    num_slots: u64,
+    is_output: [bool],
+    constants: [Option<Tensor>],
+) -> Vec<CompiledNode> {
+    let n_nodes = nodes.len()
+    let use_cnt: Vec<u64> = Vec.filled(num_slots, 0u64)
+    let single_user: Vec<u64> = Vec.filled(num_slots, std.u64.MAX)
+    let producer_idx: Vec<i64> = Vec.filled(num_slots, -1i64)
+
+    for ni in 0u64..n_nodes {
+        for sid in nodes[ni].inputs {
+            if sid != std.u64.MAX && sid < num_slots {
+                use_cnt[sid] += 1u64
+                single_user[sid] = ni
+            }
+        }
+        for sid in nodes[ni].outputs {
+            if sid != std.u64.MAX && sid < num_slots {
+                producer_idx[sid] = ni.to_i64()
+            }
+        }
+    }
+
+    let drop_node: Vec<bool> = Vec.filled(n_nodes, false)
+    for ni in 0u64..n_nodes {
+        if drop_node[ni] { continue }
+        if nodes[ni].op is .MatMulIntegerPacked { col_sums, k, n } {
+            if nodes[ni].outputs.is_empty() { continue }
+            let s0 = nodes[ni].outputs[0]
+            if s0 >= num_slots || is_output[s0] || use_cnt[s0] != 1u64 { continue }
+            let cast_ni = single_user[s0]
+            if cast_ni <= ni || cast_ni >= n_nodes || drop_node[cast_ni] { continue }
+            if !(nodes[cast_ni].op is .Cast { to }) || to != DTYPE_FLOAT { continue }
+            if nodes[cast_ni].outputs.is_empty() { continue }
+            let s1 = nodes[cast_ni].outputs[0]
+
+            // Check if Cast(FLOAT) feeds a single Mul(s1, scale) where scale is ready before `ni`.
+            let final_out = s1
+            let scale_slot: u64 = std.u64.MAX
+            let mul_ni_drop: u64 = std.u64.MAX
+            if s1 < num_slots && !is_output[s1] && use_cnt[s1] == 1u64 {
+                let mul_ni = single_user[s1]
+                if mul_ni > cast_ni && mul_ni < n_nodes && !drop_node[mul_ni] && (nodes[mul_ni].op is .Mul) && nodes[mul_ni].inputs.len() == 2u64 && !nodes[mul_ni].outputs.is_empty() {
+                    let m_in0 = nodes[mul_ni].inputs[0]
+                    let m_in1 = nodes[mul_ni].inputs[1]
+                    let other = if m_in0 == s1 { m_in1 } else if m_in1 == s1 { m_in0 } else { std.u64.MAX }
+                    if other < num_slots {
+                        let ready = (constants[other] is .Some(_)) || (producer_idx[other] >= 0i64 && producer_idx[other] < ni.to_i64())
+                        if ready {
+                            scale_slot = other
+                            final_out = nodes[mul_ni].outputs[0]
+                            mul_ni_drop = mul_ni
+                        }
+                    }
+                }
+            }
+
+            let new_ins: Vec<u64> = []
+            for idx in 0u64..4u64 {
+                if idx < nodes[ni].inputs.len() {
+                    new_ins.push(nodes[ni].inputs[idx])
+                } else {
+                    new_ins.push(std.u64.MAX)
+                }
+            }
+            if scale_slot != std.u64.MAX {
+                new_ins.push(scale_slot)
+            }
+            nodes[ni].op = CompiledOp.MatMulIntegerPackedF32 { col_sums: col_sums.clone(), k, n }
+            nodes[ni].inputs = move new_ins
+            nodes[ni].outputs = [final_out]
+            drop_node[cast_ni] = true
+            if mul_ni_drop != std.u64.MAX {
+                drop_node[mul_ni_drop] = true
+            }
+        }
+    }
+
+    let kept: Vec<CompiledNode> = Vec.with_capacity(n_nodes)
+    let ni: u64 = 0u64
+    for nd in move nodes {
+        if !drop_node[ni] {
+            kept.push(move nd)
+        }
+        ni += 1u64
+    }
+    kept
+}
+
+/// Pre-packs constant INT8 weight matrices in-place for `MatMulInteger`, `DynamicQuantizeLSTM`,
+/// and 1D pointwise `ConvInteger` when their constant slots are used exclusively in that role.
+priv fn pack_quantized_weights(
+    mut nodes: Vec<CompiledNode>,
+    mut constants: Vec<Option<Tensor>>,
+    is_output: [bool],
+) {
+    let num_slots = constants.len()
+    // Track how each constant slot is used:
+    // 0 = unused, 1 = MatMulInteger RHS only, 2 = LSTM W/R only, 3 = ineligible/shared mixed use.
+    let role: Vec<u8> = Vec.with_capacity(num_slots)
+    for _ in 0u64..num_slots { role.push(0u8) }
+    for sid in 0u64..num_slots {
+        if is_output[sid] { role[sid] = 3u8 }
+    }
+    for ni in 0u64..nodes.len() {
+        let op = nodes[ni].op
+        let ins = nodes[ni].inputs.view_of()
+        for idx in 0u64..ins.len() {
+            let sid = ins[idx]
+            if sid == std.u64.MAX || sid >= num_slots { continue }
+            let want: u8 = match op {
+                .MatMulInteger if idx == 1u64 => 1u8,
+                .DynamicQuantizeLSTM { .. } if idx == 1u64 || idx == 2u64 => 2u8,
+                _ => 3u8,
+            }
+            if role[sid] == 0u8 {
+                role[sid] = want
+            } else if role[sid] != want {
+                role[sid] = 3u8
+            }
+        }
+    }
+
+    let packed_sums: Map<u64, (Vec<i32>, u64, u64)> = Map.new()
+
+    for ni in 0u64..nodes.len() {
+        let ins = nodes[ni].inputs.view_of()
+        match nodes[ni].op {
+            .MatMulInteger => {
+                if ins.len() >= 2u64 {
+                    let b_sid = ins[1]
+                    if b_sid < num_slots && role[b_sid] == 1u8 {
+                        if packed_sums.lookup(b_sid) is .Some(info) {
+                            let (cs, k, n) = info
+                            nodes[ni].op = CompiledOp.MatMulIntegerPacked { col_sums: cs.clone(), k, n }
+                        } else if constants[b_sid] is .Some(bt) && bt.dtype == DTYPE_INT8 && bt.shape.len() == 2u64 && bt.shape[0] >= 32u64 {
+                            let k = bt.shape[0]
+                            let n = bt.shape[1]
+                            let (b_t, cs) = transpose_i8_and_sum_cols(bt.u8s.view_of(), k, n)
+                            constants[b_sid] = .Some(Tensor.from_i8([n, k], move b_t))
+                            packed_sums.insert(b_sid, (cs.clone(), k, n))
+                            nodes[ni].op = CompiledOp.MatMulIntegerPacked { col_sums: move cs, k, n }
+                        }
+                    }
+                }
+            }
+            .ConvInteger { strides, pads, dilations, group, .. } => {
+                if ins.len() >= 2u64 && group == 1u64 {
+                    let w_sid = ins[1]
+                    if w_sid < num_slots && constants[w_sid] is .Some(wt) && wt.dtype == DTYPE_INT8 && wt.shape.len() == 3u64 && wt.shape[2] == 1u64 && wt.shape[1] >= 32u64 {
+                        let c_out = wt.shape[0]
+                        let c_in = wt.shape[1]
+                        let ws: Vec<i32> = Vec.with_capacity(c_out)
+                        for co in 0u64..c_out {
+                            let base = co * c_in
+                            let s: i32 = 0i32
+                            for ci in 0u64..c_in { s += wt.u8s[base + ci].to_i8().to_i32() }
+                            ws.push(s)
+                        }
+                        nodes[ni].op = CompiledOp.ConvInteger {
+                            strides: strides.clone(),
+                            pads: pads.clone(),
+                            dilations: dilations.clone(),
+                            group,
+                            w_row_sums: move ws,
+                        }
+                    }
+                }
+            }
+            .DynamicQuantizeLSTM { hidden_size, .. } => {
+                if ins.len() >= 3u64 && hidden_size >= 32u64 {
+                    let w_sid = ins[1]
+                    let r_sid = ins[2]
+                    let gates_dim = 4u64 * hidden_size
+                    let w_cs: Vec<i32> = []
+                    let r_cs: Vec<i32> = []
+                    if w_sid < num_slots && role[w_sid] == 2u8 {
+                        if packed_sums.lookup(w_sid) is .Some(info) {
+                            w_cs = info.0.clone()
+                        } else if constants[w_sid] is .Some(wt) && wt.dtype == DTYPE_INT8 && wt.shape.len() == 3u64 && wt.shape[0] == 1u64 && wt.shape[1] >= 32u64 && wt.shape[2] == gates_dim {
+                            let in_dim = wt.shape[1]
+                            let (w_t, cs) = transpose_i8_and_sum_cols(wt.u8s.view_of(), in_dim, gates_dim)
+                            constants[w_sid] = .Some(Tensor.from_i8([1u64, gates_dim, in_dim], move w_t))
+                            packed_sums.insert(w_sid, (cs.clone(), in_dim, gates_dim))
+                            w_cs = move cs
+                        }
+                    }
+                    if r_sid < num_slots && role[r_sid] == 2u8 {
+                        if packed_sums.lookup(r_sid) is .Some(info) {
+                            r_cs = info.0.clone()
+                        } else if constants[r_sid] is .Some(rt) && rt.dtype == DTYPE_INT8 && rt.shape.len() == 3u64 && rt.shape[0] == 1u64 && rt.shape[1] == hidden_size && rt.shape[2] == gates_dim {
+                            let (r_t, cs) = transpose_i8_and_sum_cols(rt.u8s.view_of(), hidden_size, gates_dim)
+                            constants[r_sid] = .Some(Tensor.from_i8([1u64, gates_dim, hidden_size], move r_t))
+                            packed_sums.insert(r_sid, (cs.clone(), hidden_size, gates_dim))
+                            r_cs = move cs
+                        }
+                    }
+                    if !w_cs.is_empty() || !r_cs.is_empty() {
+                        nodes[ni].op = CompiledOp.DynamicQuantizeLSTM {
+                            hidden_size,
+                            w_col_sums: move w_cs,
+                            r_col_sums: move r_cs,
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn clone_compiled_op(op: CompiledOp) -> CompiledOp {
+    match op {
+        .Constant { value } => CompiledOp.Constant { value: clone_tensor(value) },
+        .ConstantOfShape { fill_int, fill_f32, fill_i64 } => CompiledOp.ConstantOfShape { fill_int, fill_f32, fill_i64 },
+        .Identity => CompiledOp.Identity,
+        .Cast { to } => CompiledOp.Cast { to },
+        .Shape { start, end_opt } => CompiledOp.Shape { start, end_opt },
+        .Equal => CompiledOp.Equal,
+        .Less => CompiledOp.Less,
+        .LessOrEqual => CompiledOp.LessOrEqual,
+        .Greater => CompiledOp.Greater,
+        .GreaterOrEqual => CompiledOp.GreaterOrEqual,
+        .And => CompiledOp.And,
+        .Not => CompiledOp.Not,
+        .Where => CompiledOp.Where,
+        .Range => CompiledOp.Range,
+        .Expand => CompiledOp.Expand,
+        .Tile => CompiledOp.Tile,
+        .Reshape { allowzero } => CompiledOp.Reshape { allowzero },
+        .Transpose { perm } => CompiledOp.Transpose { perm: perm.clone() },
+        .Slice => CompiledOp.Slice,
+        .Concat { axis } => CompiledOp.Concat { axis },
+        .Split { axis } => CompiledOp.Split { axis },
+        .Gather { axis } => CompiledOp.Gather { axis },
+        .Unsqueeze { axes } => CompiledOp.Unsqueeze { axes: axes.clone() },
+        .Squeeze { axes } => CompiledOp.Squeeze { axes: axes.clone() },
+        .Pad { mode } => CompiledOp.Pad { mode },
+        .Conv1d { stride, pad_l, pad_r, dilation, group } => CompiledOp.Conv1d { stride, pad_l, pad_r, dilation, group },
+        .ConvTranspose1d { stride, pad_l, pad_r, dilation, group, output_padding } => CompiledOp.ConvTranspose1d { stride, pad_l, pad_r, dilation, group, output_padding },
+        .MatMul => CompiledOp.MatMul,
+        .Gemm { alpha, beta, trans_a, trans_b } => CompiledOp.Gemm { alpha, beta, trans_a, trans_b },
+        .Add => CompiledOp.Add,
+        .Sub => CompiledOp.Sub,
+        .Mul => CompiledOp.Mul,
+        .Div => CompiledOp.Div,
+        .Pow => CompiledOp.Pow,
+        .Neg => CompiledOp.Neg,
+        .Sqrt => CompiledOp.Sqrt,
+        .Reciprocal => CompiledOp.Reciprocal,
+        .Sin => CompiledOp.Sin,
+        .Cos => CompiledOp.Cos,
+        .Exp => CompiledOp.Exp,
+        .Erf => CompiledOp.Erf,
+        .Relu => CompiledOp.Relu,
+        .Elu { alpha } => CompiledOp.Elu { alpha },
+        .Sigmoid => CompiledOp.Sigmoid,
+        .Tanh => CompiledOp.Tanh,
+        .LayerNorm { axis, eps } => CompiledOp.LayerNorm { axis, eps },
+        .Softmax { axis } => CompiledOp.Softmax { axis },
+        .ReduceMean { axes, keepdims } => CompiledOp.ReduceMean { axes: axes.clone(), keepdims },
+        .ReduceSum { axes, keepdims } => CompiledOp.ReduceSum { axes: axes.clone(), keepdims },
+        .DynamicQuantizeLinear => CompiledOp.DynamicQuantizeLinear,
+        .DequantizeLinear { axis } => CompiledOp.DequantizeLinear { axis },
+        .MatMulInteger => CompiledOp.MatMulInteger,
+        .MatMulIntegerPacked { col_sums, k, n } => CompiledOp.MatMulIntegerPacked { col_sums: col_sums.clone(), k, n },
+        .MatMulIntegerPackedF32 { col_sums, k, n } => CompiledOp.MatMulIntegerPackedF32 { col_sums: col_sums.clone(), k, n },
+        .ConvInteger { strides, pads, dilations, group, w_row_sums } => CompiledOp.ConvInteger {
+            strides: strides.clone(),
+            pads: pads.clone(),
+            dilations: dilations.clone(),
+            group,
+            w_row_sums: w_row_sums.clone(),
+        },
+        .DynamicQuantizeLSTM { hidden_size, w_col_sums, r_col_sums } => CompiledOp.DynamicQuantizeLSTM {
+            hidden_size,
+            w_col_sums: w_col_sums.clone(),
+            r_col_sums: r_col_sums.clone(),
+        },
+    }
+}
+
+/// Three-stage partition of a `CompiledGraph` into two independent input branches (`branch_a`, `branch_b`)
+/// plus their combined `tail` subgraph (ideal for splitting fused RNN-T `decoder_joint` graphs so the
+/// encoder projection runs once per utterance and the LSTM predictor runs only on non-blank emissions).
+pub struct SplitPlan {
+    pub branch_a: CompiledGraph,
+    pub branch_b: CompiledGraph,
+    pub tail: CompiledGraph,
+    /// Boundary input names in `tail` fed by `branch_a` outputs (in order).
+    pub a_to_tail: Vec<str>,
+    /// Boundary input names in `tail` fed by `branch_b` outputs (trailing after `b_graph_outputs`).
+    pub b_to_tail: Vec<str>,
+    /// Original graph output indices emitted directly by `branch_b` (in order, before `b_to_tail`).
+    pub b_graph_outputs: Vec<u64>,
+    /// Original graph output indices emitted by `tail` (in order).
+    pub tail_graph_outputs: Vec<u64>,
+}
+
+priv fn build_sub_compiled_graph(
+    parent: CompiledGraph,
+    node_indices: [u64],
+    in_specs: [(str, u64)],
+    out_parent_slots: [u64],
+) -> CompiledGraph {
+    let slot_remap: Map<u64, u64> = Map.new()
+    let next_slot: u64 = 0u64
+
+    let input_slots: Map<str, u64> = Map.new()
+    for i in 0u64..in_specs.len() {
+        let (nm, psid) = in_specs[i]
+        let cid = match slot_remap.lookup(psid) {
+            .Some(id) => id,
+            .None => {
+                let id = next_slot
+                next_slot += 1u64
+                slot_remap.insert(psid, id)
+                id
+            }
+        }
+        input_slots.insert(nm.clone(), cid)
+    }
+
+    let sub_nodes: Vec<CompiledNode> = Vec.with_capacity(node_indices.len())
+    for ni in node_indices {
+        let pn = parent.nodes[ni]
+        let ins: Vec<u64> = Vec.with_capacity(pn.inputs.len())
+        for psid in pn.inputs {
+            if psid == std.u64.MAX {
+                ins.push(std.u64.MAX)
+            } else {
+                let cid = match slot_remap.lookup(psid) {
+                    .Some(id) => id,
+                    .None => {
+                        let id = next_slot
+                        next_slot += 1u64
+                        slot_remap.insert(psid, id)
+                        id
+                    }
+                }
+                ins.push(cid)
+            }
+        }
+        let outs: Vec<u64> = Vec.with_capacity(pn.outputs.len())
+        for psid in pn.outputs {
+            if psid == std.u64.MAX {
+                outs.push(std.u64.MAX)
+            } else {
+                let cid = match slot_remap.lookup(psid) {
+                    .Some(id) => id,
+                    .None => {
+                        let id = next_slot
+                        next_slot += 1u64
+                        slot_remap.insert(psid, id)
+                        id
+                    }
+                }
+                outs.push(cid)
+            }
+        }
+        sub_nodes.push(CompiledNode {
+            op: clone_compiled_op(pn.op),
+            inputs: move ins,
+            outputs: move outs,
+        })
+    }
+
+    let output_slots: Vec<u64> = Vec.with_capacity(out_parent_slots.len())
+    for psid in out_parent_slots {
+        let cid = match slot_remap.lookup(psid) {
+            .Some(id) => id,
+            .None => {
+                let id = next_slot
+                next_slot += 1u64
+                slot_remap.insert(psid, id)
+                id
+            }
+        }
+        output_slots.push(cid)
+    }
+
+    let constants: Vec<Option<Tensor>> = Vec.with_capacity(next_slot)
+    for _ in 0u64..next_slot { constants.push(.None) }
+    for psid in 0u64..parent.constants.len() {
+        if slot_remap.lookup(psid) is .Some(cid) {
+            if parent.constants[psid] is .Some(ct) {
+                constants[cid] = .Some(clone_tensor(ct))
+            }
+        }
+    }
+
+    let free_after = compute_free_after(sub_nodes.view_of(), next_slot, output_slots.view_of(), constants.view_of())
     CompiledGraph {
-        num_slots,
+        num_slots: next_slot,
         input_slots: move input_slots,
         output_slots: move output_slots,
         constants: move constants,
-        nodes: move live_nodes,
+        nodes: move sub_nodes,
         free_after: move free_after,
+    }
+}
+
+/// Automatically partitions `graph` into independent `branch_a` (depending only on `group_a`),
+/// `branch_b` (depending only on `group_b`), and combined `tail` subgraphs.
+pub fn CompiledGraph.split_two_branch(
+    graph: CompiledGraph,
+    group_a: [str],
+    group_b: [str],
+) -> SplitPlan fails { Error } {
+    let slot_tag: Vec<u8> = Vec.with_capacity(graph.num_slots)
+    for _ in 0u64..graph.num_slots { slot_tag.push(0u8) }
+
+    let a_in_specs: Vec<(str, u64)> = []
+    for nm in group_a {
+        if graph.input_slots.lookup(nm) is .Some(sid) {
+            slot_tag[sid] = 1u8
+            a_in_specs.push((nm.clone(), sid))
+        }
+    }
+    let b_in_specs: Vec<(str, u64)> = []
+    for nm in group_b {
+        if graph.input_slots.lookup(nm) is .Some(sid) {
+            if slot_tag[sid] == 1u8 {
+                fail Error.CompileFailed { message: "split_two_branch input '${nm}' appears in both groups" }
+            }
+            slot_tag[sid] = 2u8
+            b_in_specs.push((nm.clone(), sid))
+        }
+    }
+    let tail_in_specs: Vec<(str, u64)> = []
+    for kv in graph.input_slots.keys_view() {
+        let nm = kv.clone()
+        if graph.input_slots.lookup(nm) is .Some(sid) && slot_tag[sid] == 0u8 {
+            slot_tag[sid] = 3u8
+            tail_in_specs.push((nm, sid))
+        }
+    }
+
+    let a_nodes: Vec<u64> = []
+    let b_nodes: Vec<u64> = []
+    let t_nodes: Vec<u64> = []
+    for ni in 0u64..graph.nodes.len() {
+        let tag: u8 = 0u8
+        for sid in graph.nodes[ni].inputs {
+            if sid != std.u64.MAX && sid < graph.num_slots {
+                tag = tag | slot_tag[sid]
+            }
+        }
+        let target: u8 = if tag == 1u8 { 1u8 } else if tag == 2u8 { 2u8 } else { 3u8 }
+        if target == 1u8 {
+            a_nodes.push(ni)
+        } else if target == 2u8 {
+            b_nodes.push(ni)
+        } else {
+            t_nodes.push(ni)
+        }
+        for sid in graph.nodes[ni].outputs {
+            if sid != std.u64.MAX && sid < graph.num_slots {
+                slot_tag[sid] = target
+            }
+        }
+    }
+
+    // Collect boundary slots flowing from branch_a or branch_b into tail.
+    let a_boundary_seen: Vec<bool> = Vec.with_capacity(graph.num_slots)
+    let b_boundary_seen: Vec<bool> = Vec.with_capacity(graph.num_slots)
+    for _ in 0u64..graph.num_slots {
+        a_boundary_seen.push(false)
+        b_boundary_seen.push(false)
+    }
+    let a_out_slots: Vec<u64> = []
+    let a_to_tail: Vec<str> = []
+    let b_boundary_slots: Vec<u64> = []
+    let b_to_tail: Vec<str> = []
+
+    for ni in t_nodes {
+        for sid in graph.nodes[ni].inputs {
+            if sid == std.u64.MAX || sid >= graph.num_slots { continue }
+            if slot_tag[sid] == 1u8 && !a_boundary_seen[sid] {
+                a_boundary_seen[sid] = true
+                let nm = "__split_a_${a_to_tail.len()}"
+                a_out_slots.push(sid)
+                a_to_tail.push(nm.clone())
+                tail_in_specs.push((nm, sid))
+            } else if slot_tag[sid] == 2u8 && !b_boundary_seen[sid] {
+                b_boundary_seen[sid] = true
+                let nm = "__split_b_${b_to_tail.len()}"
+                b_boundary_slots.push(sid)
+                b_to_tail.push(nm.clone())
+                tail_in_specs.push((nm, sid))
+            }
+        }
+    }
+
+    let b_graph_outputs: Vec<u64> = []
+    let b_out_slots: Vec<u64> = []
+    let tail_graph_outputs: Vec<u64> = []
+    let tail_out_slots: Vec<u64> = []
+
+    for oi in 0u64..graph.output_slots.len() {
+        let sid = graph.output_slots[oi]
+        if sid < graph.num_slots && slot_tag[sid] == 2u8 {
+            b_graph_outputs.push(oi)
+            b_out_slots.push(sid)
+        } else {
+            tail_graph_outputs.push(oi)
+            tail_out_slots.push(sid)
+        }
+    }
+    for sid in b_boundary_slots {
+        b_out_slots.push(sid)
+    }
+
+    let branch_a = build_sub_compiled_graph(graph, a_nodes.view_of(), a_in_specs.view_of(), a_out_slots.view_of())
+    let branch_b = build_sub_compiled_graph(graph, b_nodes.view_of(), b_in_specs.view_of(), b_out_slots.view_of())
+    let tail = build_sub_compiled_graph(graph, t_nodes.view_of(), tail_in_specs.view_of(), tail_out_slots.view_of())
+
+    SplitPlan {
+        branch_a: move branch_a,
+        branch_b: move branch_b,
+        tail: move tail,
+        a_to_tail: move a_to_tail,
+        b_to_tail: move b_to_tail,
+        b_graph_outputs: move b_graph_outputs,
+        tail_graph_outputs: move tail_graph_outputs,
     }
 }
 

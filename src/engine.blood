@@ -25,16 +25,16 @@ priv fn get_opt_slot(vals: [Option<Tensor>], consts: [Option<Tensor>], inputs: [
     .None
 }
 
-priv fn CompiledGraph.run_core_vals(
+priv fn CompiledGraph.exec_node(
     graph: CompiledGraph,
+    ni: u64,
     mut vals: Vec<Option<Tensor>>,
-) -> Vec<Tensor> needs { blas.Blas, IntGemm } fails { Error } {
+) needs { blas.Blas, IntGemm } fails { Error } {
     let consts = graph.constants.view_of()
-    for ni in 0u64..graph.nodes.len() {
-        let node = graph.nodes[ni]
-        let ins = node.inputs.view_of()
-        let outs = node.outputs.view_of()
-        match node.op {
+    let node = graph.nodes[ni]
+    let ins = node.inputs.view_of()
+    let outs = node.outputs.view_of()
+    match node.op {
             .Constant { .. } => ()
             .ConstantOfShape { fill_int, fill_f32, fill_i64 } => {
                 let sh_t = get_slot(vals.view_of(), consts, ins[0])?
@@ -373,8 +373,9 @@ priv fn CompiledGraph.run_core_vals(
             }
             .Sigmoid => {
                 let x = get_slot(vals.view_of(), consts, ins[0])?
-                let out: Vec<f32> = Vec.with_capacity(x.f32s.len())
-                for v in x.f32s { out.push(1.0f32 / (1.0f32 + std.f32.exp(-v))) }
+                let n = x.f32s.len()
+                let out: Vec<f32> = Vec.filled(n, 0.0f32)
+                IntGemm.sigmoid_f32(x.f32s.view_of(), mut out.slice_mut(0u64, n))
                 vals[outs[0]] = .Some(Tensor.from_f32(x.shape.clone(), move out))
             }
             .Tanh => {
@@ -429,14 +430,29 @@ priv fn CompiledGraph.run_core_vals(
                 let bzp = get_opt_slot(vals.view_of(), consts, ins, 3u64)
                 vals[outs[0]] = .Some(exec_matmul_integer(a, b, azp, bzp)?)
             }
-            .ConvInteger { strides, pads, dilations, group } => {
+            .MatMulIntegerPacked { col_sums, k, n } => {
+                let a = get_slot(vals.view_of(), consts, ins[0])?
+                let b_t = get_slot(vals.view_of(), consts, ins[1])?
+                let azp = get_opt_slot(vals.view_of(), consts, ins, 2u64)
+                let bzp = get_opt_slot(vals.view_of(), consts, ins, 3u64)
+                vals[outs[0]] = .Some(exec_matmul_integer_packed(a, b_t, azp, bzp, col_sums.view_of(), k, n)?)
+            }
+            .MatMulIntegerPackedF32 { col_sums, k, n } => {
+                let a = get_slot(vals.view_of(), consts, ins[0])?
+                let b_t = get_slot(vals.view_of(), consts, ins[1])?
+                let azp = get_opt_slot(vals.view_of(), consts, ins, 2u64)
+                let bzp = get_opt_slot(vals.view_of(), consts, ins, 3u64)
+                let sc = get_opt_slot(vals.view_of(), consts, ins, 4u64)
+                vals[outs[0]] = .Some(exec_matmul_integer_packed_f32(a, b_t, azp, bzp, sc, col_sums.view_of(), k, n)?)
+            }
+            .ConvInteger { strides, pads, dilations, group, w_row_sums } => {
                 let x = get_slot(vals.view_of(), consts, ins[0])?
                 let w = get_slot(vals.view_of(), consts, ins[1])?
                 let xzp = get_opt_slot(vals.view_of(), consts, ins, 2u64)
                 let wzp = get_opt_slot(vals.view_of(), consts, ins, 3u64)
-                vals[outs[0]] = .Some(exec_conv_integer(x, w, xzp, wzp, strides.view_of(), pads.view_of(), dilations.view_of(), group)?)
+                vals[outs[0]] = .Some(exec_conv_integer(x, w, xzp, wzp, strides.view_of(), pads.view_of(), dilations.view_of(), group, w_row_sums.view_of())?)
             }
-            .DynamicQuantizeLSTM { hidden_size } => {
+            .DynamicQuantizeLSTM { hidden_size, w_col_sums, r_col_sums } => {
                 let x = get_slot(vals.view_of(), consts, ins[0])?
                 let w = get_slot(vals.view_of(), consts, ins[1])?
                 let r = get_slot(vals.view_of(), consts, ins[2])?
@@ -447,7 +463,7 @@ priv fn CompiledGraph.run_core_vals(
                 let w_zp = get_opt_slot(vals.view_of(), consts, ins, 9u64)
                 let r_sc = get_slot(vals.view_of(), consts, ins[10])?
                 let r_zp = get_opt_slot(vals.view_of(), consts, ins, 11u64)
-                let (y, yh, yc) = exec_dynamic_quantize_lstm(x, w, r, b, h0, c0, w_sc, w_zp, r_sc, r_zp, hidden_size)?
+                let (y, yh, yc) = exec_dynamic_quantize_lstm(x, w, r, b, h0, c0, w_sc, w_zp, r_sc, r_zp, hidden_size, w_col_sums.view_of(), r_col_sums.view_of())?
                 if outs.len() > 0u64 && outs[0] != std.u64.MAX { vals[outs[0]] = .Some(move y) }
                 if outs.len() > 1u64 && outs[1] != std.u64.MAX { vals[outs[1]] = .Some(move yh) }
                 if outs.len() > 2u64 && outs[2] != std.u64.MAX { vals[outs[2]] = .Some(move yc) }
@@ -457,6 +473,15 @@ priv fn CompiledGraph.run_core_vals(
         for sid in graph.free_after[ni] {
             vals[sid] = .None
         }
+}
+
+priv fn CompiledGraph.run_core_vals(
+    graph: CompiledGraph,
+    mut vals: Vec<Option<Tensor>>,
+) -> Vec<Tensor> needs { blas.Blas, IntGemm } fails { Error } {
+    let consts = graph.constants.view_of()
+    for ni in 0u64..graph.nodes.len() {
+        graph.exec_node(ni, mut vals)?
     }
 
     // Move output tensors out directly when slots are unique, avoiding KV-cache clones.

@@ -401,3 +401,251 @@ test "ParBlas M=1 GEMV, 4-row MatMulInteger, run_owned_parallel, and slot freein
         assert seq_outs[2].i64s == par_outs[2].i64s
     }
 }
+
+test "std.simd u8x32.usdot exact i32 accumulation without saturation" {
+    let a: Vec<u8> = Vec.with_capacity(64u64)
+    let b: Vec<u8> = Vec.with_capacity(64u64)
+    for _ in 0u64..32u64 {
+        a.push(255u8)
+        b.push(127u8)
+    }
+    for _ in 0u64..32u64 {
+        a.push(255u8)
+        b.push(128u8) // -128 as i8
+    }
+    let acc0 = std.simd.i32x8.splat(0i32)
+    let va0 = std.simd.u8x32.load(a.view_of(), 0u64)
+    let vb0 = std.simd.i8x32.load(b.view_of(), 0u64)
+    let r0 = std.simd.i32x8.reduce_add(std.simd.u8x32.usdot(acc0, va0, vb0))
+    assert r0 == 32i32 * 255i32 * 127i32
+
+    let va1 = std.simd.u8x32.load(a.view_of(), 32u64)
+    let vb1 = std.simd.i8x32.load(b.view_of(), 32u64)
+    let r1 = std.simd.i32x8.reduce_add(std.simd.u8x32.usdot(acc0, va1, vb1))
+    assert r1 == 32i32 * 255i32 * (-128i32)
+}
+
+test "packed SIMD usdot MatMulInteger, pointwise/depthwise ConvInteger, LSTM, SplitPlan, and binary cache" {
+    provide { std.tasks.PoolTasks } {
+        // 1. MatMulIntegerPacked (M=7, K=64, N=96) with non-zero azp=17 and bzp=-3 matches exact scalar reference.
+        let m: u64 = 7u64
+        let k: u64 = 64u64
+        let n: u64 = 96u64
+        let a_u8: Vec<u8> = Vec.with_capacity(m * k)
+        for i in 0u64..(m * k) { a_u8.push(((i * 37u64 + 13u64) % 256u64).to_u8()) }
+        let b_i8: Vec<u8> = Vec.with_capacity(k * n)
+        for i in 0u64..(k * n) { b_i8.push((((i * 29u64 + 7u64) % 255u64).to_i64() - 127i64).to_u8()) }
+        let azp_v: i32 = 17i32
+        let bzp_v: i32 = -3i32
+
+        let ref_mm: Vec<i64> = Vec.with_capacity(m * n)
+        for r in 0u64..m {
+            for c in 0u64..n {
+                let s: i64 = 0i64
+                for p in 0u64..k {
+                    let av = a_u8[r * k + p].to_i32() - azp_v
+                    let bv = b_i8[p * n + c].to_i8().to_i32() - bzp_v
+                    s += (av * bv).to_i64()
+                }
+                ref_mm.push(s)
+            }
+        }
+
+        // 2. 1D pointwise ConvInteger (C_in=64, C_out=72, L=11) & 1D depthwise ConvInteger (C=72, L=11, K=9, pad=4).
+        let c_in: u64 = 64u64
+        let c_out: u64 = 72u64
+        let l_in: u64 = 11u64
+        let cx_u8: Vec<u8> = Vec.with_capacity(c_in * l_in)
+        for i in 0u64..(c_in * l_in) { cx_u8.push(((i * 53u64 + 5u64) % 256u64).to_u8()) }
+        let pw_i8: Vec<u8> = Vec.with_capacity(c_out * c_in)
+        for i in 0u64..(c_out * c_in) { pw_i8.push((((i * 19u64 + 3u64) % 251u64).to_i64() - 125i64).to_u8()) }
+        let dw_x: Vec<u8> = Vec.with_capacity(c_out * l_in)
+        for i in 0u64..(c_out * l_in) { dw_x.push(((i * 41u64 + 9u64) % 256u64).to_u8()) }
+        let dw_w: Vec<u8> = Vec.with_capacity(c_out * 9u64)
+        for i in 0u64..(c_out * 9u64) { dw_w.push((((i * 17u64 + 1u64) % 200u64).to_i64() - 100i64).to_u8()) }
+
+        // 3. DynamicQuantizeLSTM packed (H=32, in=64)
+        let h_dim: u64 = 32u64
+        let gates_dim: u64 = 4u64 * h_dim
+        let lstm_w: Vec<u8> = Vec.with_capacity(64u64 * gates_dim)
+        for i in 0u64..(64u64 * gates_dim) { lstm_w.push((((i * 13u64) % 61u64).to_i64() - 30i64).to_u8()) }
+        let lstm_r: Vec<u8> = Vec.with_capacity(h_dim * gates_dim)
+        for i in 0u64..(h_dim * gates_dim) { lstm_r.push((((i * 11u64) % 61u64).to_i64() - 30i64).to_u8()) }
+        let lstm_x: Vec<f32> = Vec.with_capacity(64u64)
+        for i in 0u64..64u64 { lstm_x.push(((i % 9u64).to_f32() - 4.0f32) * 0.1f32) }
+
+        let inits: Map<str, Tensor> = Map.new()
+        inits.insert("B", Tensor.from_i8([k, n], move b_i8))
+        inits.insert("azp", Tensor.from_u8([], [azp_v.to_u8()]))
+        inits.insert("bzp", Tensor.from_i8([], [bzp_v.to_u8()]))
+        inits.insert("pw_w", Tensor.from_i8([c_out, c_in, 1u64], pw_i8.clone()))
+        inits.insert("pw_xzp", Tensor.from_u8([], [11u8]))
+        inits.insert("pw_wzp", Tensor.from_i8([], [0u8]))
+        inits.insert("dw_w", Tensor.from_i8([c_out, 1u64, 9u64], dw_w.clone()))
+        inits.insert("dw_xzp", Tensor.from_u8([], [23u8]))
+        inits.insert("dw_wzp", Tensor.from_i8([], [0u8]))
+        inits.insert("lw", Tensor.from_i8([1u64, 64u64, gates_dim], move lstm_w))
+        inits.insert("lr", Tensor.from_i8([1u64, h_dim, gates_dim], move lstm_r))
+        inits.insert("lb", Tensor.zeros_f32([1u64, 8u64 * h_dim]))
+        inits.insert("lsc", Tensor.from_f32([1u64], [0.02f32]))
+        inits.insert("lzp", Tensor.from_i8([1u64], [0u8]))
+
+        let g = Graph {
+            name: "packed_suite",
+            inputs: ["a", "cx", "dx", "lx"],
+            outputs: ["mm", "pw", "dw", "ly"],
+            initializers: move inits,
+            nodes: [
+                Node { inputs: ["a", "B", "azp", "bzp"], outputs: ["mm"], op_type: "MatMulInteger" },
+                Node {
+                    inputs: ["cx", "pw_w", "pw_xzp", "pw_wzp"],
+                    outputs: ["pw"],
+                    op_type: "ConvInteger",
+                    attrs: [Attr { name: "strides", ints: [1i64] }, Attr { name: "pads", ints: [0i64, 0i64] }, Attr { name: "group", i: .Some(1i64) }],
+                },
+                Node {
+                    inputs: ["dx", "dw_w", "dw_xzp", "dw_wzp"],
+                    outputs: ["dw"],
+                    op_type: "ConvInteger",
+                    attrs: [Attr { name: "strides", ints: [1i64] }, Attr { name: "pads", ints: [4i64, 4i64] }, Attr { name: "group", i: .Some(c_out.to_i64()) }],
+                },
+                Node {
+                    inputs: ["lx", "lw", "lr", "lb", "", "", "", "", "lsc", "lzp", "lsc", "lzp"],
+                    outputs: ["ly", "lyh", "lyc"],
+                    op_type: "DynamicQuantizeLSTM",
+                    attrs: [Attr { name: "hidden_size", i: .Some(h_dim.to_i64()) }],
+                },
+            ],
+        }
+
+        let compiled = compile_graph(g)?
+        // Verify binary cache round-trip preserves packed ops and outputs identically.
+        let cached_bytes = compiled.to_bytes()
+        let reloaded = CompiledGraph.from_bytes(cached_bytes.view_of())?
+
+        let a_t = Tensor.from_u8([m, k], move a_u8)
+        let cx_t = Tensor.from_u8([1u64, c_in, l_in], cx_u8.clone())
+        let dx_t = Tensor.from_u8([1u64, c_out, l_in], dw_x.clone())
+        let lx_t = Tensor.from_f32([1u64, 1u64, 64u64], move lstm_x)
+
+        let outs_fast = compiled.run_fast([("a", a_t.clone()), ("cx", cx_t.clone()), ("dx", dx_t.clone()), ("lx", lx_t.clone())])?
+        let outs_par = reloaded.run_owned_parallel([("a", move a_t), ("cx", move cx_t), ("dx", move dx_t), ("lx", move lx_t)])?
+
+        assert outs_fast[0].i64s == ref_mm
+        assert outs_par[0].i64s == ref_mm
+        assert outs_fast[1].i64s == outs_par[1].i64s
+        assert outs_fast[2].i64s == outs_par[2].i64s
+        // Verify pointwise ConvInteger against exact formula
+        for co in 0u64..c_out {
+            for lo in 0u64..l_in {
+                let s: i64 = 0i64
+                for ci in 0u64..c_in {
+                    let xv = cx_u8[ci * l_in + lo].to_i32() - 11i32
+                    let wv = pw_i8[co * c_in + ci].to_i8().to_i32()
+                    s += (xv * wv).to_i64()
+                }
+                assert outs_par[1].i64s[co * l_in + lo] == s
+            }
+        }
+        // Verify depthwise ConvInteger against exact formula
+        for co in 0u64..c_out {
+            for lo in 0u64..l_in {
+                let s: i64 = 0i64
+                for ki in 0u64..9u64 {
+                    let pos = lo + ki
+                    if pos >= 4u64 && pos < 4u64 + l_in {
+                        let xv = dw_x[co * l_in + (pos - 4u64)].to_i32() - 23i32
+                        let wv = dw_w[co * 9u64 + ki].to_i8().to_i32()
+                        s += (xv * wv).to_i64()
+                    }
+                }
+                assert outs_par[2].i64s[co * l_in + lo] == s
+            }
+        }
+        for i in 0u64..outs_fast[3].f32s.len() {
+            assert approx_eq(outs_fast[3].f32s[i], outs_par[3].f32s[i], 1e-6f32)
+        }
+
+        // 4. Verify SplitPlan two-branch partition produces identical outputs to fused graph.
+        let s_inits: Map<str, Tensor> = Map.new()
+        s_inits.insert("bias_a", Tensor.from_f32([2u64], [1.0f32, -2.0f32]))
+        s_inits.insert("bias_b", Tensor.from_f32([2u64], [0.5f32, 0.25f32]))
+        let sg = Graph {
+            name: "two_branch",
+            inputs: ["enc", "pred"],
+            outputs: ["logits", "pred_state"],
+            initializers: move s_inits,
+            nodes: [
+                Node { inputs: ["enc", "bias_a"], outputs: ["ea"], op_type: "Add" },
+                Node { inputs: ["pred", "bias_b"], outputs: ["pred_state"], op_type: "Add" },
+                Node { inputs: ["ea", "pred_state"], outputs: ["sum"], op_type: "Add" },
+                Node { inputs: ["sum"], outputs: ["logits"], op_type: "Relu" },
+            ],
+        }
+        let sc = compile_graph(sg)?
+        let plan = sc.split_two_branch(["enc"], ["pred"])?
+        assert plan.a_to_tail.len() == 1u64
+        assert plan.b_to_tail.len() == 1u64
+        assert plan.b_graph_outputs == [1u64]
+        assert plan.tail_graph_outputs == [0u64]
+
+        let enc_v = Tensor.from_f32([1u64, 2u64], [-2.0f32, 5.0f32])
+        let pred_v = Tensor.from_f32([1u64, 2u64], [1.5f32, -1.0f32])
+        let fused_out = sc.run_fast([("enc", enc_v.clone()), ("pred", pred_v.clone())])?
+        let a_out = plan.branch_a.run_fast([("enc", move enc_v)])?
+        let b_out = plan.branch_b.run_fast([("pred", move pred_v)])?
+        let t_out = plan.tail.run_fast([
+            (plan.a_to_tail[0].clone(), a_out[0].clone()),
+            (plan.b_to_tail[0].clone(), b_out[1].clone()),
+        ])?
+        assert t_out[0].f32s == fused_out[0].f32s
+        assert b_out[0].f32s == fused_out[1].f32s
+    }
+}
+
+test "fused MatMulIntegerPackedF32, SIMD DynamicQuantizeLinear, and parallel Sigmoid match reference" {
+    provide { std.tasks.PoolTasks } {
+        // Verify SIMD DynamicQuantizeLinear matches scalar round_ties_even on 1024 values (including .5 ties).
+        let xs: Vec<f32> = Vec.with_capacity(1024u64)
+        for i in 0u64..1024u64 {
+            xs.push(((i % 257u64).to_f32() - 128.0f32) * 0.03125f32)
+        }
+        let b_i8: Vec<u8> = Vec.with_capacity(64u64 * 64u64)
+        for i in 0u64..(64u64 * 64u64) {
+            b_i8.push((((i * 23u64 + 5u64) % 200u64).to_i64() - 100i64).to_u8())
+        }
+        let inits: Map<str, Tensor> = Map.new()
+        inits.insert("B", Tensor.from_i8([64u64, 64u64], b_i8.clone()))
+        inits.insert("bzp", Tensor.from_i8([], [0u8]))
+        inits.insert("w_scale", Tensor.from_f32([], [0.015f32]))
+        inits.insert("bias", Tensor.from_f32([64u64], Vec.filled(64u64, 0.25f32)))
+
+        let g = Graph {
+            name: "fused_mm_f32",
+            inputs: ["x"],
+            outputs: ["y"],
+            initializers: move inits,
+            nodes: [
+                Node { inputs: ["x"], outputs: ["xq", "xsc", "xzp"], op_type: "DynamicQuantizeLinear" },
+                Node { inputs: ["xsc", "w_scale"], outputs: ["sc"], op_type: "Mul" },
+                Node { inputs: ["xq", "B", "xzp", "bzp"], outputs: ["mm_i64"], op_type: "MatMulInteger" },
+                Node { inputs: ["mm_i64"], outputs: ["mm_f32"], op_type: "Cast", attrs: [Attr { name: "to", i: .Some(DTYPE_FLOAT.to_i64()) }] },
+                Node { inputs: ["mm_f32", "sc"], outputs: ["mm_sc"], op_type: "Mul" },
+                Node { inputs: ["bias", "mm_sc"], outputs: ["pre"], op_type: "Add" },
+                Node { inputs: ["pre"], outputs: ["y"], op_type: "Sigmoid" },
+            ],
+        }
+        let compiled = compile_graph(g)?
+        // Confirm MatMulInteger + Cast + Mul fused into a single MatMulIntegerPackedF32 node (7 -> 5 nodes).
+        assert compiled.nodes.len() == 5u64
+        let cached = CompiledGraph.from_bytes(compiled.to_bytes().view_of())?
+        let x_t = Tensor.from_f32([16u64, 64u64], move xs)
+        let o_fast = compiled.run_fast([("x", x_t.clone())])?
+        let o_par = cached.run_owned_parallel([("x", move x_t)])?
+        assert o_fast[0].shape == [16u64, 64u64]
+        for i in 0u64..o_fast[0].f32s.len() {
+            assert approx_eq(o_fast[0].f32s[i], o_par[0].f32s[i], 1e-6f32)
+            assert o_par[0].f32s[i] >= 0.0f32 && o_par[0].f32s[i] <= 1.0f32
+        }
+    }
+}

@@ -299,10 +299,9 @@ priv fn decode_tensor(data: [u8], mut r: proto.Reader) -> (str, Tensor) fails { 
     if dtype == DTYPE_UINT8 || dtype == DTYPE_INT8 {
         let u8s: Vec<u8> = []
         if has_raw {
-            u8s = Vec.with_capacity(raw_len)
-            for i in 0u64..raw_len {
-                u8s.push(data[raw_start + i])
-            }
+            let b = std.bytes.Bytes.with_capacity(raw_len)
+            b.push_bytes(data[raw_start..(raw_start + raw_len)])
+            u8s = std.bytes.Bytes.into_vec(move b)
         } else {
             u8s = Vec.with_capacity(int32_vals.len())
             for v in int32_vals {

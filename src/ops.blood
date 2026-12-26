@@ -55,62 +55,129 @@ priv fn apply_binop_f32(op_kind: u8, x: f32, y: f32) -> f32 {
     std.f32.pow(x, y)
 }
 
+priv fn simd_binop_same_f32(op_kind: u8, a: [f32], b: [f32], mut out: [f32]) {
+    let n = out.len()
+    let i: u64 = 0u64
+    if op_kind == 0u8 {
+        while i + 8u64 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i)), mut out, i)
+            i += 8u64
+        }
+        while i < n { out[i] = a[i] + b[i]; i += 1u64 }
+    } else if op_kind == 1u8 {
+        while i + 8u64 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i)), mut out, i)
+            i += 8u64
+        }
+        while i < n { out[i] = a[i] * b[i]; i += 1u64 }
+    } else if op_kind == 2u8 {
+        while i + 8u64 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.div(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i)), mut out, i)
+            i += 8u64
+        }
+        while i < n { out[i] = a[i] / b[i]; i += 1u64 }
+    } else if op_kind == 4u8 {
+        while i + 8u64 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.sub(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i)), mut out, i)
+            i += 8u64
+        }
+        while i < n { out[i] = a[i] - b[i]; i += 1u64 }
+    } else {
+        while i < n { out[i] = std.f32.pow(a[i], b[i]); i += 1u64 }
+    }
+}
+
+priv fn simd_binop_scalar_rhs_f32(op_kind: u8, a: [f32], bv: f32, mut out: [f32]) {
+    let n = out.len()
+    let i: u64 = 0u64
+    if op_kind == 0u8 {
+        let vb = std.simd.f32x8.splat(bv)
+        while i + 8u64 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(a, i), vb), mut out, i)
+            i += 8u64
+        }
+        while i < n { out[i] = a[i] + bv; i += 1u64 }
+    } else if op_kind == 1u8 {
+        let vb = std.simd.f32x8.splat(bv)
+        while i + 8u64 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(a, i), vb), mut out, i)
+            i += 8u64
+        }
+        while i < n { out[i] = a[i] * bv; i += 1u64 }
+    } else if op_kind == 2u8 {
+        let inv = 1.0f32 / bv
+        let vi = std.simd.f32x8.splat(inv)
+        while i + 8u64 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(a, i), vi), mut out, i)
+            i += 8u64
+        }
+        while i < n { out[i] = a[i] * inv; i += 1u64 }
+    } else if op_kind == 4u8 {
+        let vb = std.simd.f32x8.splat(bv)
+        while i + 8u64 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.sub(std.simd.f32x8.load_slice(a, i), vb), mut out, i)
+            i += 8u64
+        }
+        while i < n { out[i] = a[i] - bv; i += 1u64 }
+    } else if bv == 2.0f32 {
+        while i + 8u64 <= n {
+            let va = std.simd.f32x8.load_slice(a, i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(va, va), mut out, i)
+            i += 8u64
+        }
+        while i < n { let v = a[i]; out[i] = v * v; i += 1u64 }
+    } else {
+        while i < n { out[i] = std.f32.pow(a[i], bv); i += 1u64 }
+    }
+}
+
+priv fn simd_binop_scalar_lhs_f32(op_kind: u8, av: f32, b: [f32], mut out: [f32]) {
+    let nb = out.len()
+    let va = std.simd.f32x8.splat(av)
+    let i: u64 = 0u64
+    if op_kind == 4u8 {
+        while i + 8u64 <= nb {
+            std.simd.f32x8.store_slice(std.simd.f32x8.sub(va, std.simd.f32x8.load_slice(b, i)), mut out, i)
+            i += 8u64
+        }
+        while i < nb { out[i] = av - b[i]; i += 1u64 }
+    } else if op_kind == 2u8 {
+        while i + 8u64 <= nb {
+            std.simd.f32x8.store_slice(std.simd.f32x8.div(va, std.simd.f32x8.load_slice(b, i)), mut out, i)
+            i += 8u64
+        }
+        while i < nb { out[i] = av / b[i]; i += 1u64 }
+    } else {
+        for j in 0u64..nb { out[j] = std.f32.pow(av, b[j]) }
+    }
+}
+
 priv fn exec_binary_f32(op_kind: u8, a: Tensor, b: Tensor) -> Tensor fails { Error } {
     let na = a.f32s.len()
     let nb = b.f32s.len()
 
-    // Fast path 1: identical shapes (extremely hot: residual adds, GELU mul, LSTM gates)
+    // Fast path 1: identical shapes (extremely hot: residual adds, Swish/GLU mul, LSTM gates)
     if a.shape == b.shape {
-        let out: Vec<f32> = Vec.with_capacity(na)
-        if op_kind == 0u8 {
-            for i in 0u64..na { out.push(a.f32s[i] + b.f32s[i]) }
-        } else if op_kind == 1u8 {
-            for i in 0u64..na { out.push(a.f32s[i] * b.f32s[i]) }
-        } else if op_kind == 2u8 {
-            for i in 0u64..na { out.push(a.f32s[i] / b.f32s[i]) }
-        } else if op_kind == 4u8 {
-            for i in 0u64..na { out.push(a.f32s[i] - b.f32s[i]) }
-        } else {
-            for i in 0u64..na { out.push(std.f32.pow(a.f32s[i], b.f32s[i])) }
-        }
+        let out: Vec<f32> = Vec.filled(na, 0.0f32)
+        simd_binop_same_f32(op_kind, a.f32s.view_of(), b.f32s.view_of(), mut out.slice_mut(0u64, na))
         return Tensor.from_f32(a.shape.clone(), move out)
     }
 
-    // Fast path 2: scalar RHS (e.g. x / sqrt(2), x + 1, x * 0.5, x^2, x - y)
+    // Fast path 2: scalar RHS (e.g. x * scale, x / sqrt(2), x + 1, x^2)
     if nb == 1u64 && a.shape.len() >= b.shape.len() {
-        let bv = b.f32s[0]
-        let out: Vec<f32> = Vec.with_capacity(na)
-        if op_kind == 0u8 {
-            for i in 0u64..na { out.push(a.f32s[i] + bv) }
-        } else if op_kind == 1u8 {
-            for i in 0u64..na { out.push(a.f32s[i] * bv) }
-        } else if op_kind == 2u8 {
-            let inv = 1.0f32 / bv
-            for i in 0u64..na { out.push(a.f32s[i] * inv) }
-        } else if op_kind == 4u8 {
-            for i in 0u64..na { out.push(a.f32s[i] - bv) }
-        } else if bv == 2.0f32 {
-            for i in 0u64..na { let v = a.f32s[i]; out.push(v * v) }
-        } else {
-            for i in 0u64..na { out.push(std.f32.pow(a.f32s[i], bv)) }
-        }
+        let out: Vec<f32> = Vec.filled(na, 0.0f32)
+        simd_binop_scalar_rhs_f32(op_kind, a.f32s.view_of(), b.f32s[0], mut out.slice_mut(0u64, na))
         return Tensor.from_f32(a.shape.clone(), move out)
     }
 
     // Fast path 3: scalar LHS (e.g. 0.5 * (1 + erf))
     if na == 1u64 && b.shape.len() >= a.shape.len() {
         let av = a.f32s[0]
-        let out: Vec<f32> = Vec.with_capacity(nb)
-        if op_kind == 0u8 {
-            for i in 0u64..nb { out.push(av + b.f32s[i]) }
-        } else if op_kind == 1u8 {
-            for i in 0u64..nb { out.push(av * b.f32s[i]) }
-        } else if op_kind == 2u8 {
-            for i in 0u64..nb { out.push(av / b.f32s[i]) }
-        } else if op_kind == 4u8 {
-            for i in 0u64..nb { out.push(av - b.f32s[i]) }
+        let out: Vec<f32> = Vec.filled(nb, 0.0f32)
+        if op_kind == 0u8 || op_kind == 1u8 {
+            simd_binop_scalar_rhs_f32(op_kind, b.f32s.view_of(), av, mut out.slice_mut(0u64, nb))
         } else {
-            for i in 0u64..nb { out.push(std.f32.pow(av, b.f32s[i])) }
+            simd_binop_scalar_lhs_f32(op_kind, av, b.f32s.view_of(), mut out.slice_mut(0u64, nb))
         }
         return Tensor.from_f32(b.shape.clone(), move out)
     }
@@ -118,20 +185,38 @@ priv fn exec_binary_f32(op_kind: u8, a: Tensor, b: Tensor) -> Tensor fails { Err
     // Fast path 4: trailing 1D bias broadcast (A[..., D] op B[D])
     if b.shape.len() == 1u64 && !a.shape.is_empty() && nb > 0u64 && a.shape[a.shape.len() - 1u64] == nb {
         let rows = na / nb
-        let out: Vec<f32> = Vec.with_capacity(na)
+        let out: Vec<f32> = Vec.filled(na, 0.0f32)
+        let a_v = a.f32s.view_of()
+        let b_v = b.f32s.view_of()
         for r in 0u64..rows {
             let base = r * nb
-            if op_kind == 0u8 {
-                for c in 0u64..nb { out.push(a.f32s[base + c] + b.f32s[c]) }
-            } else if op_kind == 1u8 {
-                for c in 0u64..nb { out.push(a.f32s[base + c] * b.f32s[c]) }
-            } else if op_kind == 2u8 {
-                for c in 0u64..nb { out.push(a.f32s[base + c] / b.f32s[c]) }
-            } else if op_kind == 4u8 {
-                for c in 0u64..nb { out.push(a.f32s[base + c] - b.f32s[c]) }
-            } else {
-                for c in 0u64..nb { out.push(std.f32.pow(a.f32s[base + c], b.f32s[c])) }
-            }
+            simd_binop_same_f32(op_kind, a_v[base..(base + nb)], b_v, mut out.slice_mut(base, base + nb))
+        }
+        return Tensor.from_f32(a.shape.clone(), move out)
+    }
+
+    // Fast path 5: leading 1D bias broadcast (A[D] op B[..., D] for commutative Add/Mul, e.g. bias + matmul)
+    if a.shape.len() == 1u64 && !b.shape.is_empty() && na > 0u64 && b.shape[b.shape.len() - 1u64] == na && (op_kind == 0u8 || op_kind == 1u8) {
+        let rows = nb / na
+        let out: Vec<f32> = Vec.filled(nb, 0.0f32)
+        let a_v = a.f32s.view_of()
+        let b_v = b.f32s.view_of()
+        for r in 0u64..rows {
+            let base = r * na
+            simd_binop_same_f32(op_kind, b_v[base..(base + na)], a_v, mut out.slice_mut(base, base + na))
+        }
+        return Tensor.from_f32(b.shape.clone(), move out)
+    }
+
+    // Fast path 6: channel-axis 3D broadcast [1, C, L] op [1, C, 1] or [C, 1] (hot in Conv1d bias/scale!)
+    if a.shape.len() == 3u64 && a.shape[0] == 1u64 && ((b.shape.len() == 3u64 && b.shape[0] == 1u64 && b.shape[1] == a.shape[1] && b.shape[2] == 1u64) || (b.shape.len() == 2u64 && b.shape[0] == a.shape[1] && b.shape[1] == 1u64)) {
+        let c_dim = a.shape[1]
+        let l_dim = a.shape[2]
+        let out: Vec<f32> = Vec.filled(na, 0.0f32)
+        let a_v = a.f32s.view_of()
+        for c in 0u64..c_dim {
+            let base = c * l_dim
+            simd_binop_scalar_rhs_f32(op_kind, a_v[base..(base + l_dim)], b.f32s[c], mut out.slice_mut(base, base + l_dim))
         }
         return Tensor.from_f32(a.shape.clone(), move out)
     }

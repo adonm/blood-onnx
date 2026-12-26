@@ -3,8 +3,9 @@
 /// Zero `unsafe`, zero FFI, zero I/O (`caps: [.Scheduler]`).
 Package {
     name: "onnx"
-    version: "0.2.0"
+    version: "0.3.0"
     caps: [.Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
     deps: [
         Dep { name: "proto", source: .Blood, caps: [] }
         Dep { name: "blas", source: .Blood, caps: [] }

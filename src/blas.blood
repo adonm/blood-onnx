@@ -5,8 +5,17 @@ namespace onnx
 
 priv fn fma_row(mut dst: [f32], src: [f32], scale: f32) {
     let n = if dst.len() < src.len() { dst.len() } else { src.len() }
-    for j in 0u64..n {
+    let vs = std.simd.f32x8.splat(scale)
+    let j: u64 = 0u64
+    while j + 8u64 <= n {
+        let vd = std.simd.f32x8.load_slice(dst, j)
+        let vb = std.simd.f32x8.load_slice(src, j)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(vs, vb, vd), mut dst, j)
+        j += 8u64
+    }
+    while j < n {
         dst[j] = std.f32.fma(scale, src[j], dst[j])
+        j += 1u64
     }
 }
 
@@ -30,7 +39,29 @@ priv fn fma_row8(
     if b5.len() < n { n = b5.len() }
     if b6.len() < n { n = b6.len() }
     if b7.len() < n { n = b7.len() }
-    for j in 0u64..n {
+    let va0 = std.simd.f32x8.splat(a0)
+    let va1 = std.simd.f32x8.splat(a1)
+    let va2 = std.simd.f32x8.splat(a2)
+    let va3 = std.simd.f32x8.splat(a3)
+    let va4 = std.simd.f32x8.splat(a4)
+    let va5 = std.simd.f32x8.splat(a5)
+    let va6 = std.simd.f32x8.splat(a6)
+    let va7 = std.simd.f32x8.splat(a7)
+    let j: u64 = 0u64
+    while j + 8u64 <= n {
+        let acc = std.simd.f32x8.load_slice(dst, j)
+        acc = std.simd.f32x8.fma(va0, std.simd.f32x8.load_slice(b0, j), acc)
+        acc = std.simd.f32x8.fma(va1, std.simd.f32x8.load_slice(b1, j), acc)
+        acc = std.simd.f32x8.fma(va2, std.simd.f32x8.load_slice(b2, j), acc)
+        acc = std.simd.f32x8.fma(va3, std.simd.f32x8.load_slice(b3, j), acc)
+        acc = std.simd.f32x8.fma(va4, std.simd.f32x8.load_slice(b4, j), acc)
+        acc = std.simd.f32x8.fma(va5, std.simd.f32x8.load_slice(b5, j), acc)
+        acc = std.simd.f32x8.fma(va6, std.simd.f32x8.load_slice(b6, j), acc)
+        acc = std.simd.f32x8.fma(va7, std.simd.f32x8.load_slice(b7, j), acc)
+        std.simd.f32x8.store_slice(acc, mut dst, j)
+        j += 8u64
+    }
+    while j < n {
         let acc = std.f32.fma(a0, b0[j], dst[j])
         acc = std.f32.fma(a1, b1[j], acc)
         acc = std.f32.fma(a2, b2[j], acc)
@@ -39,6 +70,7 @@ priv fn fma_row8(
         acc = std.f32.fma(a5, b5[j], acc)
         acc = std.f32.fma(a6, b6[j], acc)
         dst[j] = std.f32.fma(a7, b7[j], acc)
+        j += 1u64
     }
 }
 
@@ -152,27 +184,19 @@ priv fn sgemm_tn_slice(
 
 priv fn dot_f32_row(a: [f32], b: [f32]) -> f32 {
     let k = if a.len() < b.len() { a.len() } else { b.len() }
-    let acc0: f32 = 0.0f32
-    let acc1: f32 = 0.0f32
-    let acc2: f32 = 0.0f32
-    let acc3: f32 = 0.0f32
-    let acc4: f32 = 0.0f32
-    let acc5: f32 = 0.0f32
-    let acc6: f32 = 0.0f32
-    let acc7: f32 = 0.0f32
+    let acc0 = std.simd.f32x8.splat(0.0f32)
+    let acc1 = std.simd.f32x8.splat(0.0f32)
     let p: u64 = 0u64
+    while p + 16u64 <= k {
+        acc0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, p), std.simd.f32x8.load_slice(b, p), acc0)
+        acc1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, p + 8u64), std.simd.f32x8.load_slice(b, p + 8u64), acc1)
+        p += 16u64
+    }
     while p + 8u64 <= k {
-        acc0 = std.f32.fma(a[p], b[p], acc0)
-        acc1 = std.f32.fma(a[p + 1u64], b[p + 1u64], acc1)
-        acc2 = std.f32.fma(a[p + 2u64], b[p + 2u64], acc2)
-        acc3 = std.f32.fma(a[p + 3u64], b[p + 3u64], acc3)
-        acc4 = std.f32.fma(a[p + 4u64], b[p + 4u64], acc4)
-        acc5 = std.f32.fma(a[p + 5u64], b[p + 5u64], acc5)
-        acc6 = std.f32.fma(a[p + 6u64], b[p + 6u64], acc6)
-        acc7 = std.f32.fma(a[p + 7u64], b[p + 7u64], acc7)
+        acc0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, p), std.simd.f32x8.load_slice(b, p), acc0)
         p += 8u64
     }
-    let acc = ((acc0 + acc1) + (acc2 + acc3)) + ((acc4 + acc5) + (acc6 + acc7))
+    let acc = std.simd.f32x8.reduce_add(acc0) + std.simd.f32x8.reduce_add(acc1)
     while p < k {
         acc = std.f32.fma(a[p], b[p], acc)
         p += 1u64

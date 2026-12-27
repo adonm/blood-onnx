@@ -482,6 +482,7 @@ pub fn CompiledGraph.from_bytes(data: [u8]) -> CompiledGraph fails { Error } {
 
     let free_after = compute_free_after(nodes.view_of(), num_slots, output_slots.view_of(), constants.view_of())
     CompiledGraph {
+        id: std.sync.next_unique_id(),
         num_slots,
         input_slots: move input_slots,
         output_slots: move output_slots,

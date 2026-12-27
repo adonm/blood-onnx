@@ -645,6 +645,8 @@ priv fn exec_conv1d(
 }
 
 priv fn exec_gemm(
+    graph_id: u64,
+    slot_b: u64,
     a: Tensor,
     b: Tensor,
     c_opt: Option<view Tensor>,
@@ -652,7 +654,7 @@ priv fn exec_gemm(
     beta: f32,
     trans_a: bool,
     trans_b: bool,
-) -> Tensor needs { blas.Blas } fails { Error } {
+) -> Tensor needs { blas.Blas, GpuAccel } fails { Error } {
     if a.shape.len() != 2u64 || b.shape.len() != 2u64 {
         fail Error.InferenceFailed { message: "Gemm requires 2D inputs" }
     }
@@ -663,28 +665,38 @@ priv fn exec_gemm(
     if k != k2 {
         fail Error.InferenceFailed { message: "Gemm inner dim mismatch ${k} vs ${k2}" }
     }
-    let out_f32: Vec<f32> = Vec.with_capacity(m * n)
-    for _ in 0u64..(m * n) { out_f32.push(0.0f32) }
-    let ta = if trans_a { blas.Transpose.Trans } else { blas.Transpose.NoTrans }
-    let tb = if trans_b { blas.Transpose.Trans } else { blas.Transpose.NoTrans }
-    let lda = a.shape[1]
-    let ldb = b.shape[1]
-    if (try blas.Blas.sgemm(
-        ta,
-        tb,
-        m,
-        n,
-        k,
-        alpha,
-        a.f32s.view_of(),
-        lda,
-        b.f32s.view_of(),
-        ldb,
-        0.0f32,
-        mut out_f32.slice_mut(0u64, m * n),
-        n,
-    )) is .Err(e) {
-        fail Error.InferenceFailed { message: "Gemm sgemm failed: ${std.text.show(e)}" }
+    let gpu_out: Option<Vec<f32>> = if !trans_a && alpha == 1.0f32 {
+        GpuAccel.matmul_f32(graph_id, slot_b, m, n, k, a.f32s.view_of(), b.f32s.view_of(), trans_b)
+    } else {
+        .None
+    }
+    let out_f32: Vec<f32> = match move gpu_out {
+        .Some(v) => move v,
+        .None => {
+            let buf: Vec<f32> = Vec.filled(m * n, 0.0f32)
+            let ta = if trans_a { blas.Transpose.Trans } else { blas.Transpose.NoTrans }
+            let tb = if trans_b { blas.Transpose.Trans } else { blas.Transpose.NoTrans }
+            let lda = a.shape[1]
+            let ldb = b.shape[1]
+            if (try blas.Blas.sgemm(
+                ta,
+                tb,
+                m,
+                n,
+                k,
+                alpha,
+                a.f32s.view_of(),
+                lda,
+                b.f32s.view_of(),
+                ldb,
+                0.0f32,
+                mut buf.slice_mut(0u64, m * n),
+                n,
+            )) is .Err(e) {
+                fail Error.InferenceFailed { message: "Gemm sgemm failed: ${std.text.show(e)}" }
+            }
+            move buf
+        }
     }
     if c_opt is .Some(cv) && beta != 0.0f32 {
         let clen = cv.f32s.len()
@@ -705,7 +717,7 @@ priv fn exec_gemm(
     Tensor.from_f32([m, n], move out_f32)
 }
 
-priv fn exec_matmul(a: Tensor, b: Tensor) -> Tensor needs { blas.Blas } fails { Error } {
+priv fn exec_matmul(graph_id: u64, slot_b: u64, a: Tensor, b: Tensor) -> Tensor needs { blas.Blas, GpuAccel } fails { Error } {
     let ra = a.shape.len()
     let rb = b.shape.len()
     if ra == 0u64 || rb == 0u64 {
@@ -721,7 +733,7 @@ priv fn exec_matmul(a: Tensor, b: Tensor) -> Tensor needs { blas.Blas } fails { 
     }
     if ra == 1u64 {
         let a2 = Tensor.from_f32([1u64, a.shape[0]], a.f32s.clone())
-        let res = exec_matmul(a2, b)?
+        let res = exec_matmul(graph_id, slot_b, a2, b)?
         let out_shape: Vec<u64> = Vec.with_capacity(res.shape.len() - 1u64)
         for i in 0u64..res.shape.len() {
             if i != res.shape.len() - 2u64 { out_shape.push(res.shape[i]) }
@@ -730,7 +742,7 @@ priv fn exec_matmul(a: Tensor, b: Tensor) -> Tensor needs { blas.Blas } fails { 
     }
     if rb == 1u64 {
         let b2 = Tensor.from_f32([b.shape[0], 1u64], b.f32s.clone())
-        let res = exec_matmul(a, b2)?
+        let res = exec_matmul(graph_id, std.u64.MAX, a, b2)?
         let out_shape: Vec<u64> = Vec.with_capacity(res.shape.len() - 1u64)
         for i in 0u64..(res.shape.len() - 1u64) { out_shape.push(res.shape[i]) }
         return Tensor.from_f32(move out_shape, move res.f32s)
@@ -748,6 +760,18 @@ priv fn exec_matmul(a: Tensor, b: Tensor) -> Tensor needs { blas.Blas } fails { 
         let (out_shape, m_total) = fold_matmul_2d_rhs_shape(a.shape.view_of(), n)
         if m_total == 0u64 || n == 0u64 || k == 0u64 {
             return Tensor.from_f32(move out_shape, Vec.filled(m_total * n, 0.0f32))
+        }
+        if GpuAccel.matmul_f32(
+            graph_id,
+            slot_b,
+            m_total,
+            n,
+            k,
+            a.f32s.view_of(),
+            b.f32s.view_of(),
+            false,
+        ) is .Some(out_f32) {
+            return Tensor.from_f32(move out_shape, move out_f32)
         }
         let out_f32: Vec<f32> = Vec.filled(m_total * n, 0.0f32)
         if (try blas.Blas.sgemm(

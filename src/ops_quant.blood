@@ -1400,6 +1400,8 @@ priv fn exec_matmul_integer_packed(
 }
 
 priv fn exec_matmul_integer_packed_f32(
+    graph_id: u64,
+    slot_b: u64,
     a: Tensor,
     b_t: Tensor,
     azp_opt: Option<view Tensor>,
@@ -1408,7 +1410,38 @@ priv fn exec_matmul_integer_packed_f32(
     col_sums: [i32],
     k_expect: u64,
     n: u64,
-) -> Tensor needs { IntGemm } fails { Error } {
+) -> Tensor needs { IntGemm, GpuAccel } fails { Error } {
+    // Fast GPU path: u8 A with scalar zero point, i8 packed B_t with zero b_zp, K multiple of 4.
+    let ra = a.shape.len()
+    if ra >= 2u64 && a.shape[ra - 1u64] == k_expect && k_expect > 0u64 && (k_expect & 3u64) == 0u64
+        && a.dtype != DTYPE_INT8 && b_t.dtype == DTYPE_INT8 && n > 0u64 && col_sums.len() == n {
+        let (azp_scalar, azp_per_row) = parse_zp_mode(azp_opt)
+        let (bzp_scalar, bzp_per_col) = parse_zp_mode(bzp_opt)
+        if !azp_per_row && !bzp_per_col && bzp_scalar == 0i32 {
+            let (out_shape, m_total) = fold_matmul_2d_rhs_shape(a.shape.view_of(), n)
+            if m_total > 0u64 {
+                let sc_slice: [f32] = match scale_opt {
+                    .Some(sc_t) if sc_t.f32s.len() == 1u64 || sc_t.f32s.len() == n => sc_t.f32s.view_of(),
+                    _ => [],
+                }
+                if GpuAccel.matmul_int8_packed_f32(
+                    graph_id,
+                    slot_b,
+                    m_total,
+                    n,
+                    k_expect,
+                    a.u8s.view_of(),
+                    azp_scalar,
+                    b_t.u8s.view_of(),
+                    col_sums,
+                    sc_slice,
+                ) is .Some(out_f32) {
+                    return Tensor.from_f32(move out_shape, move out_f32)
+                }
+            }
+        }
+    }
+
     let (out_shape, c_i32) = exec_matmul_integer_packed_core(a, b_t, azp_opt, bzp_opt, col_sums, k_expect, n)?
     let total = c_i32.len()
     let out_f32: Vec<f32> = Vec.filled(total, 0.0f32)

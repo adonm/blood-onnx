@@ -45,7 +45,7 @@ priv fn CompiledGraph.exec_node(
     graph: CompiledGraph,
     ni: u64,
     mut vals: Vec<Option<Tensor>>,
-) needs { blas.Blas, IntGemm } fails { Error } {
+) needs { blas.Blas, IntGemm, GpuAccel } fails { Error } {
     let consts = graph.constants.view_of()
     let node = graph.nodes[ni]
     let ins = node.inputs.view_of()
@@ -288,13 +288,15 @@ priv fn CompiledGraph.exec_node(
             .MatMul => {
                 let a = get_slot(vals.view_of(), consts, ins[0])?
                 let b = get_slot(vals.view_of(), consts, ins[1])?
-                vals[outs[0]] = .Some(exec_matmul(a, b)?)
+                let slot_b = if ins[1] < consts.len() && consts[ins[1]] is .Some(_) { ins[1] } else { std.u64.MAX }
+                vals[outs[0]] = .Some(exec_matmul(graph.id, slot_b, a, b)?)
             }
             .Gemm { alpha, beta, trans_a, trans_b } => {
                 let a = get_slot(vals.view_of(), consts, ins[0])?
                 let b = get_slot(vals.view_of(), consts, ins[1])?
                 let c = get_opt_slot(vals.view_of(), consts, ins, 2u64)
-                vals[outs[0]] = .Some(exec_gemm(a, b, c, alpha, beta, trans_a, trans_b)?)
+                let slot_b = if ins[1] < consts.len() && consts[ins[1]] is .Some(_) { ins[1] } else { std.u64.MAX }
+                vals[outs[0]] = .Some(exec_gemm(graph.id, slot_b, a, b, c, alpha, beta, trans_a, trans_b)?)
             }
             .Add => {
                 let a = get_slot(vals.view_of(), consts, ins[0])?
@@ -449,7 +451,8 @@ priv fn CompiledGraph.exec_node(
                 let azp = get_opt_slot(vals.view_of(), consts, ins, 2u64)
                 let bzp = get_opt_slot(vals.view_of(), consts, ins, 3u64)
                 let sc = get_opt_slot(vals.view_of(), consts, ins, 4u64)
-                vals[outs[0]] = .Some(exec_matmul_integer_packed_f32(a, b_t, azp, bzp, sc, col_sums.view_of(), k, n)?)
+                let slot_b = if ins[1] < consts.len() && consts[ins[1]] is .Some(_) { ins[1] } else { std.u64.MAX }
+                vals[outs[0]] = .Some(exec_matmul_integer_packed_f32(graph.id, slot_b, a, b_t, azp, bzp, sc, col_sums.view_of(), k, n)?)
             }
             .ConvInteger { strides, pads, dilations, group, w_row_sums } => {
                 let x = get_slot(vals.view_of(), consts, ins[0])?
@@ -484,7 +487,7 @@ priv fn CompiledGraph.exec_node(
 priv fn CompiledGraph.run_core_vals(
     graph: CompiledGraph,
     mut vals: Vec<Option<Tensor>>,
-) -> Vec<Tensor> needs { blas.Blas, IntGemm } fails { Error } {
+) -> Vec<Tensor> needs { blas.Blas, IntGemm, GpuAccel } fails { Error } {
     let consts = graph.constants.view_of()
     for ni in 0u64..graph.nodes.len() {
         graph.exec_node(ni, mut vals)?
@@ -547,7 +550,7 @@ pub fn CompiledGraph.run(
     named_inputs: [(str, Tensor)],
 ) -> Vec<Tensor> needs { blas.Blas } fails { Error } {
     let vals = build_vals_borrowed(graph, named_inputs)
-    provide { SeqIntGemm } {
+    provide { SeqIntGemm, NoGpuAccel } {
         graph.run_core_vals(mut vals)?
     }
 }
@@ -558,7 +561,7 @@ pub fn CompiledGraph.run_fast(
     named_inputs: [(str, Tensor)],
 ) -> Vec<Tensor> fails { Error } {
     let vals = build_vals_borrowed(graph, named_inputs)
-    provide { FastBlas, SeqIntGemm } {
+    provide { FastBlas, SeqIntGemm, NoGpuAccel } {
         graph.run_core_vals(mut vals)?
     }
 }
@@ -569,7 +572,7 @@ pub fn CompiledGraph.run_parallel(
     named_inputs: [(str, Tensor)],
 ) -> Vec<Tensor> needs { std.tasks.Tasks } fails { Error } {
     let vals = build_vals_borrowed(graph, named_inputs)
-    provide { ParBlas, ParIntGemm } {
+    provide { ParBlas, ParIntGemm, NoGpuAccel } {
         graph.run_core_vals(mut vals)?
     }
 }
@@ -580,7 +583,7 @@ pub fn CompiledGraph.run_owned_fast(
     move named_inputs: Vec<(str, Tensor)>,
 ) -> Vec<Tensor> fails { Error } {
     let vals = build_vals_owned(graph, move named_inputs)
-    provide { FastBlas, SeqIntGemm } {
+    provide { FastBlas, SeqIntGemm, NoGpuAccel } {
         graph.run_core_vals(mut vals)?
     }
 }
@@ -590,6 +593,67 @@ pub fn CompiledGraph.run_owned_parallel(
     graph: CompiledGraph,
     move named_inputs: Vec<(str, Tensor)>,
 ) -> Vec<Tensor> needs { std.tasks.Tasks } fails { Error } {
+    let vals = build_vals_owned(graph, move named_inputs)
+    provide { ParBlas, ParIntGemm, NoGpuAccel } {
+        graph.run_core_vals(mut vals)?
+    }
+}
+
+/// Pre-uploads all eligible constant weight matrices in `graph` to the active `GpuAccel` layer
+/// so the first inference call incurs zero VRAM upload latency.
+pub fn CompiledGraph.prewarm_gpu(graph: CompiledGraph) needs { GpuAccel } {
+    let consts = graph.constants.view_of()
+    for node in graph.nodes {
+        let ins = node.inputs.view_of()
+        if ins.len() < 2u64 { continue }
+        let slot_b = ins[1]
+        if slot_b >= consts.len() { continue }
+        let .Some(bt) = consts[slot_b] else { continue }
+        match node.op {
+            .MatMulIntegerPackedF32 { col_sums, k, n } => {
+                if bt.dtype == DTYPE_INT8 && k > 0u64 && (k & 3u64) == 0u64 && n > 0u64 && col_sums.len() == n {
+                    GpuAccel.prewarm_int8_weight(graph.id, slot_b, n, k, bt.u8s.view_of(), col_sums.view_of())
+                }
+            }
+            .MatMul => {
+                if !bt.is_int && !bt.is_bytes() && bt.shape.len() == 2u64 {
+                    let k = bt.shape[0]
+                    let n = bt.shape[1]
+                    if k > 0u64 && n > 0u64 {
+                        GpuAccel.prewarm_f32_weight(graph.id, slot_b, n, k, bt.f32s.view_of(), false)
+                    }
+                }
+            }
+            .Gemm { alpha, trans_a, trans_b, .. } => {
+                if !trans_a && alpha == 1.0f32 && !bt.is_int && !bt.is_bytes() && bt.shape.len() == 2u64 {
+                    let k = if trans_b { bt.shape[1] } else { bt.shape[0] }
+                    let n = if trans_b { bt.shape[0] } else { bt.shape[1] }
+                    if k > 0u64 && n > 0u64 {
+                        GpuAccel.prewarm_f32_weight(graph.id, slot_b, n, k, bt.f32s.view_of(), trans_b)
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Runs `graph` with `GpuAccel` offloading heavy GEMMs to GPU while falling back to `ParBlas` / `ParIntGemm` on CPU.
+pub fn CompiledGraph.run_with_gpu(
+    graph: CompiledGraph,
+    named_inputs: [(str, Tensor)],
+) -> Vec<Tensor> needs { std.tasks.Tasks, GpuAccel } fails { Error } {
+    let vals = build_vals_borrowed(graph, named_inputs)
+    provide { ParBlas, ParIntGemm } {
+        graph.run_core_vals(mut vals)?
+    }
+}
+
+/// Runs `graph` consuming `named_inputs` directly with `GpuAccel` + `ParBlas` / `ParIntGemm` CPU fallback.
+pub fn CompiledGraph.run_owned_with_gpu(
+    graph: CompiledGraph,
+    move named_inputs: Vec<(str, Tensor)>,
+) -> Vec<Tensor> needs { std.tasks.Tasks, GpuAccel } fails { Error } {
     let vals = build_vals_owned(graph, move named_inputs)
     provide { ParBlas, ParIntGemm } {
         graph.run_core_vals(mut vals)?

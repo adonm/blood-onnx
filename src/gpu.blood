@@ -1,0 +1,73 @@
+/// Pure-Blood optional GPU accelerator hook for `onnx`.
+/// Core `onnx` stays 100% zero-FFI (`caps: [.Scheduler]`); opt-in GPU packages
+/// (such as `onnx_vk`) provide `GpuAccel` layers and fall back cleanly to CPU
+/// whenever a method returns `false`.
+namespace onnx
+
+pub shareable service GpuAccel {
+    /// Pre-uploads a constant packed INT8 weight `b_t` (`[n, k]` i8) and `col_sums` (`[n]` i32)
+    /// for `(graph_id, slot_b)` so inference calls incur zero weight-upload overhead.
+    fn prewarm_int8_weight(graph_id: u64, slot_b: u64, n: u64, k: u64, b_t: [u8], col_sums: [i32])
+
+    /// Pre-uploads a constant F32 weight `b` (`[k, n]` if `!trans_b`, `[n, k]` if `trans_b`)
+    /// for `(graph_id, slot_b)`.
+    fn prewarm_f32_weight(graph_id: u64, slot_b: u64, n: u64, k: u64, b: [f32], trans_b: bool)
+
+    /// Executes `out[i, j] = (sum_p (a_u8[i, p] - a_zp) * b_t[j, p]) * scale[j_or_0]`.
+    /// `scale` has length `1` (per-tensor), `n` (per-column), or `0` (unit scale `1.0`).
+    /// Returns `.Some(out_f32)` (length `m * n`) if computed on GPU, or `.None` to fall back to CPU `IntGemm`.
+    fn matmul_int8_packed_f32(
+        graph_id: u64,
+        slot_b: u64,
+        m: u64,
+        n: u64,
+        k: u64,
+        a_u8: [u8],
+        a_zp: i32,
+        b_t: [u8],
+        col_sums: [i32],
+        scale: [f32],
+    ) -> Option<Vec<f32>>
+
+    /// Executes F32 GEMM `out[m, n] = a[m, k] * B` (`B` is `[k, n]` if `!trans_b`, `[n, k]` if `trans_b`).
+    /// `slot_b` is `u64.MAX` for non-constant `B`.
+    /// Returns `.Some(out_f32)` (length `m * n`) if computed on GPU, or `.None` to fall back to CPU `blas.Blas`.
+    fn matmul_f32(
+        graph_id: u64,
+        slot_b: u64,
+        m: u64,
+        n: u64,
+        k: u64,
+        a: [f32],
+        b: [f32],
+        trans_b: bool,
+    ) -> Option<Vec<f32>>
+}
+
+/// Default no-op GPU layer: always falls back to CPU `blas.Blas` and `IntGemm`.
+pub layer NoGpuAccel: GpuAccel {
+    fn prewarm_int8_weight(_graph_id: u64, _slot_b: u64, _n: u64, _k: u64, _b_t: [u8], _col_sums: [i32]) {}
+    fn prewarm_f32_weight(_graph_id: u64, _slot_b: u64, _n: u64, _k: u64, _b: [f32], _trans_b: bool) {}
+    fn matmul_int8_packed_f32(
+        _graph_id: u64,
+        _slot_b: u64,
+        _m: u64,
+        _n: u64,
+        _k: u64,
+        _a_u8: [u8],
+        _a_zp: i32,
+        _b_t: [u8],
+        _col_sums: [i32],
+        _scale: [f32],
+    ) -> Option<Vec<f32>> { .None }
+    fn matmul_f32(
+        _graph_id: u64,
+        _slot_b: u64,
+        _m: u64,
+        _n: u64,
+        _k: u64,
+        _a: [f32],
+        _b: [f32],
+        _trans_b: bool,
+    ) -> Option<Vec<f32>> { .None }
+}

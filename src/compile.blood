@@ -71,6 +71,7 @@ priv struct CompiledNode {
 /// Pre-compiled pure-Blood ONNX execution plan with dense integer tensor slots,
 /// pre-populated static constants/weights, and per-node slot-liveness release lists.
 pub struct CompiledGraph {
+    pub id: u64,
     priv num_slots: u64,
     priv input_slots: Map<str, u64>,
     priv output_slots: Vec<u64>,
@@ -480,6 +481,7 @@ priv fn compile_graph_direct(move graph: Graph, extra_inputs: Vec<str>) -> Compi
     let free_after = compute_free_after(live_nodes.view_of(), num_slots, output_slots.view_of(), constants.view_of())
 
     CompiledGraph {
+        id: std.sync.next_unique_id(),
         num_slots,
         input_slots: move input_slots,
         output_slots: move output_slots,
@@ -966,6 +968,7 @@ priv fn build_sub_compiled_graph(
 
     let free_after = compute_free_after(sub_nodes.view_of(), next_slot, output_slots.view_of(), constants.view_of())
     CompiledGraph {
+        id: std.sync.next_unique_id(),
         num_slots: next_slot,
         input_slots: move input_slots,
         output_slots: move output_slots,

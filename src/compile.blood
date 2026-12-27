@@ -135,6 +135,18 @@ priv fn find_attr_tensor(attrs: [Attr], name: str) -> Option<Tensor> {
     .None
 }
 
+priv fn parse_conv1d_attrs(attrs: [Attr]) -> (u64, u64, u64, u64, u64) {
+    let strides = find_attr_ints(attrs, "strides")
+    let pads = find_attr_ints(attrs, "pads")
+    let dilations = find_attr_ints(attrs, "dilations")
+    let group = find_attr_i(attrs, "group", 1i64).to_u64()
+    let stride = if strides.is_empty() { 1u64 } else { strides[0].to_u64() }
+    let pad_l = if pads.is_empty() { 0u64 } else { pads[0].to_u64() }
+    let pad_r = if pads.len() >= 2u64 { pads[1].to_u64() } else { pad_l }
+    let dilation = if dilations.is_empty() { 1u64 } else { dilations[0].to_u64() }
+    (stride, pad_l, pad_r, dilation, group)
+}
+
 priv fn intern_slot(mut map: Map<str, u64>, name: str) -> u64 {
     if map.lookup(name) is .Some(id) {
         return id
@@ -324,25 +336,11 @@ priv fn compile_graph_direct(move graph: Graph, extra_inputs: Vec<str>) -> Compi
             let mode: u8 = if mode_s == "reflect" { 1u8 } else if mode_s == "edge" { 2u8 } else { 0u8 }
             CompiledOp.Pad { mode }
         } else if n.op_type == "Conv" {
-            let strides = find_attr_ints(attrs, "strides")
-            let pads = find_attr_ints(attrs, "pads")
-            let dilations = find_attr_ints(attrs, "dilations")
-            let group = find_attr_i(attrs, "group", 1i64).to_u64()
-            let stride = if strides.is_empty() { 1u64 } else { strides[0].to_u64() }
-            let pad_l = if pads.is_empty() { 0u64 } else { pads[0].to_u64() }
-            let pad_r = if pads.len() >= 2u64 { pads[1].to_u64() } else { pad_l }
-            let dilation = if dilations.is_empty() { 1u64 } else { dilations[0].to_u64() }
+            let (stride, pad_l, pad_r, dilation, group) = parse_conv1d_attrs(attrs)
             CompiledOp.Conv1d { stride, pad_l, pad_r, dilation, group }
         } else if n.op_type == "ConvTranspose" {
-            let strides = find_attr_ints(attrs, "strides")
-            let pads = find_attr_ints(attrs, "pads")
-            let dilations = find_attr_ints(attrs, "dilations")
+            let (stride, pad_l, pad_r, dilation, group) = parse_conv1d_attrs(attrs)
             let out_pads = find_attr_ints(attrs, "output_padding")
-            let group = find_attr_i(attrs, "group", 1i64).to_u64()
-            let stride = if strides.is_empty() { 1u64 } else { strides[0].to_u64() }
-            let pad_l = if pads.is_empty() { 0u64 } else { pads[0].to_u64() }
-            let pad_r = if pads.len() >= 2u64 { pads[1].to_u64() } else { pad_l }
-            let dilation = if dilations.is_empty() { 1u64 } else { dilations[0].to_u64() }
             let output_padding = if out_pads.is_empty() { 0u64 } else { out_pads[0].to_u64() }
             CompiledOp.ConvTranspose1d { stride, pad_l, pad_r, dilation, group, output_padding }
         } else if n.op_type == "MatMul" {

@@ -25,6 +25,22 @@ priv fn get_opt_slot(vals: [Option<Tensor>], consts: [Option<Tensor>], inputs: [
     .None
 }
 
+priv fn exec_reduce_node(
+    vals: [Option<Tensor>],
+    consts: [Option<Tensor>],
+    ins: [u64],
+    axes: [i64],
+    keepdims: bool,
+    is_mean: bool,
+) -> Tensor fails { Error } {
+    let x = get_slot(vals, consts, ins[0])?
+    let ax_vec = match get_opt_slot(vals, consts, ins, 1u64) {
+        .Some(t) => t.i64s.clone(),
+        .None => axes.to_vec(),
+    }
+    exec_reduce(x, ax_vec.view_of(), keepdims, is_mean)?
+}
+
 priv fn CompiledGraph.exec_node(
     graph: CompiledGraph,
     ni: u64,
@@ -395,20 +411,10 @@ priv fn CompiledGraph.exec_node(
                 vals[outs[0]] = .Some(exec_softmax(x, axis)?)
             }
             .ReduceMean { axes, keepdims } => {
-                let x = get_slot(vals.view_of(), consts, ins[0])?
-                let ax_vec = match get_opt_slot(vals.view_of(), consts, ins, 1u64) {
-                    .Some(t) => t.i64s.clone(),
-                    .None => axes.clone(),
-                }
-                vals[outs[0]] = .Some(exec_reduce(x, ax_vec.view_of(), keepdims, true)?)
+                vals[outs[0]] = .Some(exec_reduce_node(vals.view_of(), consts, ins, axes.view_of(), keepdims, true)?)
             }
             .ReduceSum { axes, keepdims } => {
-                let x = get_slot(vals.view_of(), consts, ins[0])?
-                let ax_vec = match get_opt_slot(vals.view_of(), consts, ins, 1u64) {
-                    .Some(t) => t.i64s.clone(),
-                    .None => axes.clone(),
-                }
-                vals[outs[0]] = .Some(exec_reduce(x, ax_vec.view_of(), keepdims, false)?)
+                vals[outs[0]] = .Some(exec_reduce_node(vals.view_of(), consts, ins, axes.view_of(), keepdims, false)?)
             }
             .DynamicQuantizeLinear => {
                 let x = get_slot(vals.view_of(), consts, ins[0])?

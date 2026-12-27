@@ -3,111 +3,50 @@
 namespace onnx
 
 priv fn eval_cmp_f32(kind: u8, a: f32, b: f32) -> i64 {
-    let ok = if kind == 0u8 { a == b }
-        else if kind == 1u8 { a < b }
-        else if kind == 2u8 { a <= b }
-        else if kind == 3u8 { a > b }
-        else { a >= b }
+    let ok = match kind { 0u8 => a == b, 1u8 => a < b, 2u8 => a <= b, 3u8 => a > b, _ => a >= b }
     if ok { 1i64 } else { 0i64 }
 }
 
 priv fn eval_cmp_i64(kind: u8, a: i64, b: i64) -> i64 {
-    let ok = if kind == 0u8 { a == b }
-        else if kind == 1u8 { a < b }
-        else if kind == 2u8 { a <= b }
-        else if kind == 3u8 { a > b }
-        else { a >= b }
+    let ok = match kind { 0u8 => a == b, 1u8 => a < b, 2u8 => a <= b, 3u8 => a > b, _ => a >= b }
     if ok { 1i64 } else { 0i64 }
 }
 
-/// Broadcast comparison: kind 0=Equal, 1=Less, 2=LessOrEqual, 3=Greater, 4=GreaterOrEqual.
-priv fn exec_compare(kind: u8, a: Tensor, b: Tensor) -> Tensor fails { Error } {
-    let out_shape = broadcast_shape(a.shape.view_of(), b.shape.view_of())?
-    let rank = out_shape.len()
-    let total: u64 = 1u64
-    for d in out_shape { total *= d }
-    if total == 0u64 {
-        return Tensor { shape: move out_shape, is_int: true, dtype: DTYPE_BOOL, f32s: [], i64s: [], u8s: [] }
+/// Broadcast boolean binary op: kind 0..=4 compare (Equal, Less, LessOrEqual, Greater, GreaterOrEqual), kind 5=And.
+priv fn exec_bool_binary(kind: u8, a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    let bc = prepare_binary_broadcast(a.shape.view_of(), b.shape.view_of())?
+    if bc.total == 0u64 {
+        return Tensor { shape: move bc.out_shape, is_int: true, dtype: DTYPE_BOOL, f32s: [], i64s: [], u8s: [] }
     }
-
-    let sa = compute_strides(a.shape.view_of())
-    let sb = compute_strides(b.shape.view_of())
-    let ra = a.shape.len()
-    let rb = b.shape.len()
-    let ea: Vec<u64> = Vec.with_capacity(rank)
-    let eb: Vec<u64> = Vec.with_capacity(rank)
-    for i in 0u64..rank {
-        ea.push(if i + ra >= rank && a.shape[i + ra - rank] != 1u64 { sa[i + ra - rank] } else { 0u64 })
-        eb.push(if i + rb >= rank && b.shape[i + rb - rank] != 1u64 { sb[i + rb - rank] } else { 0u64 })
-    }
-
-    let out: Vec<i64> = Vec.with_capacity(total)
-    let coords: Vec<u64> = Vec.with_capacity(rank)
-    for _ in 0u64..rank { coords.push(0u64) }
+    let out: Vec<i64> = Vec.with_capacity(bc.total)
+    let coords: Vec<u64> = Vec.filled(bc.out_shape.len(), 0u64)
     let ia: u64 = 0u64
     let ib: u64 = 0u64
     let use_int = a.is_int && b.is_int
-    for _ in 0u64..total {
-        if use_int {
+    for _ in 0u64..bc.total {
+        if kind == 5u8 {
+            out.push(if a.i64s[ia] != 0i64 && b.i64s[ib] != 0i64 { 1i64 } else { 0i64 })
+        } else if use_int {
             out.push(eval_cmp_i64(kind, a.i64s[ia], b.i64s[ib]))
         } else {
             let va = if a.is_int { a.i64s[ia].to_f32() } else { a.f32s[ia] }
             let vb = if b.is_int { b.i64s[ib].to_f32() } else { b.f32s[ib] }
             out.push(eval_cmp_f32(kind, va, vb))
         }
-        let d = rank
-        while d > 0u64 {
-            d -= 1u64
-            coords[d] += 1u64
-            ia += ea[d]
-            ib += eb[d]
-            if coords[d] < out_shape[d] { break }
-            ia -= coords[d] * ea[d]
-            ib -= coords[d] * eb[d]
-            coords[d] = 0u64
-        }
+        let (na, nb) = step_binary_broadcast(bc, mut coords.slice_mut(0u64, coords.len()), ia, ib)
+        ia = na
+        ib = nb
     }
-    Tensor { shape: move out_shape, is_int: true, dtype: DTYPE_BOOL, f32s: [], i64s: move out, u8s: [] }
+    Tensor { shape: move bc.out_shape, is_int: true, dtype: DTYPE_BOOL, f32s: [], i64s: move out, u8s: [] }
+}
+
+/// Broadcast comparison: kind 0=Equal, 1=Less, 2=LessOrEqual, 3=Greater, 4=GreaterOrEqual.
+priv fn exec_compare(kind: u8, a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    exec_bool_binary(kind, a, b)?
 }
 
 priv fn exec_and(a: Tensor, b: Tensor) -> Tensor fails { Error } {
-    let out_shape = broadcast_shape(a.shape.view_of(), b.shape.view_of())?
-    let rank = out_shape.len()
-    let total: u64 = 1u64
-    for d in out_shape { total *= d }
-    if total == 0u64 {
-        return Tensor { shape: move out_shape, is_int: true, dtype: DTYPE_BOOL, f32s: [], i64s: [], u8s: [] }
-    }
-    let sa = compute_strides(a.shape.view_of())
-    let sb = compute_strides(b.shape.view_of())
-    let ra = a.shape.len()
-    let rb = b.shape.len()
-    let ea: Vec<u64> = Vec.with_capacity(rank)
-    let eb: Vec<u64> = Vec.with_capacity(rank)
-    for i in 0u64..rank {
-        ea.push(if i + ra >= rank && a.shape[i + ra - rank] != 1u64 { sa[i + ra - rank] } else { 0u64 })
-        eb.push(if i + rb >= rank && b.shape[i + rb - rank] != 1u64 { sb[i + rb - rank] } else { 0u64 })
-    }
-    let out: Vec<i64> = Vec.with_capacity(total)
-    let coords: Vec<u64> = Vec.with_capacity(rank)
-    for _ in 0u64..rank { coords.push(0u64) }
-    let ia: u64 = 0u64
-    let ib: u64 = 0u64
-    for _ in 0u64..total {
-        out.push(if a.i64s[ia] != 0i64 && b.i64s[ib] != 0i64 { 1i64 } else { 0i64 })
-        let d = rank
-        while d > 0u64 {
-            d -= 1u64
-            coords[d] += 1u64
-            ia += ea[d]
-            ib += eb[d]
-            if coords[d] < out_shape[d] { break }
-            ia -= coords[d] * ea[d]
-            ib -= coords[d] * eb[d]
-            coords[d] = 0u64
-        }
-    }
-    Tensor { shape: move out_shape, is_int: true, dtype: DTYPE_BOOL, f32s: [], i64s: move out, u8s: [] }
+    exec_bool_binary(5u8, a, b)?
 }
 
 priv fn exec_not(x: Tensor) -> Tensor {
@@ -118,104 +57,54 @@ priv fn exec_not(x: Tensor) -> Tensor {
     Tensor { shape: x.shape.clone(), is_int: true, dtype: DTYPE_BOOL, f32s: [], i64s: move out, u8s: [] }
 }
 
+priv fn where_typed<T: Copy>(
+    cond: [i64],
+    x: [T],
+    y: [T],
+    out_shape: [u64],
+    ec: [u64],
+    ex: [u64],
+    ey: [u64],
+    total: u64,
+) -> Vec<T> {
+    let coords: Vec<u64> = Vec.filled(out_shape.len(), 0u64)
+    let ic: u64 = 0u64
+    let ix: u64 = 0u64
+    let iy: u64 = 0u64
+    let out: Vec<T> = Vec.with_capacity(total)
+    for _ in 0u64..total {
+        out.push(if cond[ic] != 0i64 { x[ix].clone() } else { y[iy].clone() })
+        let (nc, nx, ny) = step_coords_3(mut coords.slice_mut(0u64, coords.len()), out_shape, ec, ex, ey, ic, ix, iy)
+        ic = nc
+        ix = nx
+        iy = ny
+    }
+    out
+}
+
 priv fn exec_where(cond: Tensor, x: Tensor, y: Tensor) -> Tensor fails { Error } {
     let sh_cx = broadcast_shape(cond.shape.view_of(), x.shape.view_of())?
     let out_shape = broadcast_shape(sh_cx.view_of(), y.shape.view_of())?
     let rank = out_shape.len()
-    let total: u64 = 1u64
-    for d in out_shape { total *= d }
-
+    let total = shape_numel(out_shape.view_of())
     if total == 0u64 {
-        if x.is_bytes() {
-            return Tensor { shape: move out_shape, is_int: false, dtype: x.dtype, f32s: [], i64s: [], u8s: [] }
-        }
-        if x.is_int {
-            return Tensor.from_i64(move out_shape, [])
-        }
-        return Tensor.from_f32(move out_shape, [])
+        return tensor_empty_like(x, move out_shape)
     }
 
-    let sc = compute_strides(cond.shape.view_of())
-    let sx = compute_strides(x.shape.view_of())
-    let sy = compute_strides(y.shape.view_of())
-    let rc = cond.shape.len()
-    let rx = x.shape.len()
-    let ry = y.shape.len()
-    let ec: Vec<u64> = Vec.with_capacity(rank)
-    let ex: Vec<u64> = Vec.with_capacity(rank)
-    let ey: Vec<u64> = Vec.with_capacity(rank)
-    for i in 0u64..rank {
-        ec.push(if i + rc >= rank && cond.shape[i + rc - rank] != 1u64 { sc[i + rc - rank] } else { 0u64 })
-        ex.push(if i + rx >= rank && x.shape[i + rx - rank] != 1u64 { sx[i + rx - rank] } else { 0u64 })
-        ey.push(if i + ry >= rank && y.shape[i + ry - rank] != 1u64 { sy[i + ry - rank] } else { 0u64 })
-    }
-
-    let coords: Vec<u64> = Vec.with_capacity(rank)
-    for _ in 0u64..rank { coords.push(0u64) }
-    let ic: u64 = 0u64
-    let ix: u64 = 0u64
-    let iy: u64 = 0u64
+    let ec = broadcast_strides(cond.shape.view_of(), rank)
+    let ex = broadcast_strides(x.shape.view_of(), rank)
+    let ey = broadcast_strides(y.shape.view_of(), rank)
 
     if x.is_bytes() {
-        let out: Vec<u8> = Vec.with_capacity(total)
-        for _ in 0u64..total {
-            out.push(if cond.i64s[ic] != 0i64 { x.u8s[ix] } else { y.u8s[iy] })
-            let d = rank
-            while d > 0u64 {
-                d -= 1u64
-                coords[d] += 1u64
-                ic += ec[d]
-                ix += ex[d]
-                iy += ey[d]
-                if coords[d] < out_shape[d] { break }
-                ic -= coords[d] * ec[d]
-                ix -= coords[d] * ex[d]
-                iy -= coords[d] * ey[d]
-                coords[d] = 0u64
-            }
-        }
-        return Tensor { shape: move out_shape, is_int: false, dtype: x.dtype, f32s: [], i64s: [], u8s: move out }
+        let out = where_typed(cond.i64s.view_of(), x.u8s.view_of(), y.u8s.view_of(), out_shape.view_of(), ec.view_of(), ex.view_of(), ey.view_of(), total)
+        Tensor { shape: move out_shape, is_int: false, dtype: x.dtype, f32s: [], i64s: [], u8s: move out }
+    } else if x.is_int {
+        let out = where_typed(cond.i64s.view_of(), x.i64s.view_of(), y.i64s.view_of(), out_shape.view_of(), ec.view_of(), ex.view_of(), ey.view_of(), total)
+        Tensor.from_i64(move out_shape, move out)
+    } else {
+        let out = where_typed(cond.i64s.view_of(), x.f32s.view_of(), y.f32s.view_of(), out_shape.view_of(), ec.view_of(), ex.view_of(), ey.view_of(), total)
+        Tensor.from_f32(move out_shape, move out)
     }
-
-    if x.is_int {
-        let out: Vec<i64> = Vec.with_capacity(total)
-        for _ in 0u64..total {
-            out.push(if cond.i64s[ic] != 0i64 { x.i64s[ix] } else { y.i64s[iy] })
-            let d = rank
-            while d > 0u64 {
-                d -= 1u64
-                coords[d] += 1u64
-                ic += ec[d]
-                ix += ex[d]
-                iy += ey[d]
-                if coords[d] < out_shape[d] { break }
-                ic -= coords[d] * ec[d]
-                ix -= coords[d] * ex[d]
-                iy -= coords[d] * ey[d]
-                coords[d] = 0u64
-            }
-        }
-        return Tensor.from_i64(move out_shape, move out)
-    }
-
-    let out: Vec<f32> = Vec.with_capacity(total)
-    for _ in 0u64..total {
-        out.push(if cond.i64s[ic] != 0i64 { x.f32s[ix] } else { y.f32s[iy] })
-        let d = rank
-        while d > 0u64 {
-            d -= 1u64
-            coords[d] += 1u64
-            ic += ec[d]
-            ix += ex[d]
-            iy += ey[d]
-            if coords[d] < out_shape[d] { break }
-            ic -= coords[d] * ec[d]
-            ix -= coords[d] * ex[d]
-            iy -= coords[d] * ey[d]
-            coords[d] = 0u64
-        }
-    }
-    Tensor.from_f32(move out_shape, move out)
 }
 
 priv fn exec_range(start_t: Tensor, limit_t: Tensor, delta_t: Tensor) -> Tensor fails { Error } {
@@ -254,80 +143,47 @@ priv fn exec_range(start_t: Tensor, limit_t: Tensor, delta_t: Tensor) -> Tensor 
     Tensor.from_f32([n], move out)
 }
 
+priv fn tile_typed<T: Copy>(
+    src: [T],
+    src_shape: [u64],
+    out_shape: [u64],
+    in_strides: [u64],
+    total: u64,
+) -> Vec<T> {
+    let rank = out_shape.len()
+    let coords: Vec<u64> = Vec.filled(rank, 0u64)
+    let out: Vec<T> = Vec.with_capacity(total)
+    for _ in 0u64..total {
+        let src_i: u64 = 0u64
+        for d in 0u64..rank { src_i += (coords[d] % src_shape[d]) * in_strides[d] }
+        out.push(src[src_i].clone())
+        step_coords(mut coords.slice_mut(0u64, rank), out_shape)
+    }
+    out
+}
+
 priv fn exec_expand(x: Tensor, shape_t: Tensor) -> Tensor fails { Error } {
     let target: Vec<u64> = Vec.with_capacity(shape_t.i64s.len())
     for v in shape_t.i64s {
         target.push(v.to_u64())
     }
     let out_shape = broadcast_shape(x.shape.view_of(), target.view_of())?
-    let rank = out_shape.len()
-    let total: u64 = 1u64
-    for d in out_shape { total *= d }
-
+    let total = shape_numel(out_shape.view_of())
     if total == 0u64 {
-        if x.is_bytes() {
-            return Tensor { shape: move out_shape, is_int: false, dtype: x.dtype, f32s: [], i64s: [], u8s: [] }
-        }
-        if x.is_int { return Tensor.from_i64(move out_shape, []) }
-        return Tensor.from_f32(move out_shape, [])
+        return tensor_empty_like(x, move out_shape)
     }
 
-    let sx = compute_strides(x.shape.view_of())
-    let rx = x.shape.len()
-    let ex: Vec<u64> = Vec.with_capacity(rank)
-    for i in 0u64..rank {
-        ex.push(if i + rx >= rank && x.shape[i + rx - rank] != 1u64 { sx[i + rx - rank] } else { 0u64 })
-    }
-    let coords: Vec<u64> = Vec.with_capacity(rank)
-    for _ in 0u64..rank { coords.push(0u64) }
-    let ix: u64 = 0u64
-
+    let ex = broadcast_strides(x.shape.view_of(), out_shape.len())
     if x.is_bytes() {
-        let out: Vec<u8> = Vec.with_capacity(total)
-        for _ in 0u64..total {
-            out.push(x.u8s[ix])
-            let d = rank
-            while d > 0u64 {
-                d -= 1u64
-                coords[d] += 1u64
-                ix += ex[d]
-                if coords[d] < out_shape[d] { break }
-                ix -= coords[d] * ex[d]
-                coords[d] = 0u64
-            }
-        }
-        return Tensor { shape: move out_shape, is_int: false, dtype: x.dtype, f32s: [], i64s: [], u8s: move out }
+        let out = gather_strided(x.u8s.view_of(), out_shape.view_of(), ex.view_of(), total)
+        Tensor { shape: move out_shape, is_int: false, dtype: x.dtype, f32s: [], i64s: [], u8s: move out }
+    } else if x.is_int {
+        let out = gather_strided(x.i64s.view_of(), out_shape.view_of(), ex.view_of(), total)
+        Tensor.from_i64(move out_shape, move out)
+    } else {
+        let out = gather_strided(x.f32s.view_of(), out_shape.view_of(), ex.view_of(), total)
+        Tensor.from_f32(move out_shape, move out)
     }
-    if x.is_int {
-        let out: Vec<i64> = Vec.with_capacity(total)
-        for _ in 0u64..total {
-            out.push(x.i64s[ix])
-            let d = rank
-            while d > 0u64 {
-                d -= 1u64
-                coords[d] += 1u64
-                ix += ex[d]
-                if coords[d] < out_shape[d] { break }
-                ix -= coords[d] * ex[d]
-                coords[d] = 0u64
-            }
-        }
-        return Tensor.from_i64(move out_shape, move out)
-    }
-    let out: Vec<f32> = Vec.with_capacity(total)
-    for _ in 0u64..total {
-        out.push(x.f32s[ix])
-        let d = rank
-        while d > 0u64 {
-            d -= 1u64
-            coords[d] += 1u64
-            ix += ex[d]
-            if coords[d] < out_shape[d] { break }
-            ix -= coords[d] * ex[d]
-            coords[d] = 0u64
-        }
-    }
-    Tensor.from_f32(move out_shape, move out)
 }
 
 priv fn exec_tile(x: Tensor, repeats_t: Tensor) -> Tensor fails { Error } {
@@ -343,63 +199,42 @@ priv fn exec_tile(x: Tensor, repeats_t: Tensor) -> Tensor fails { Error } {
         total *= dim
     }
     if total == 0u64 {
-        if x.is_bytes() {
-            return Tensor { shape: move out_shape, is_int: false, dtype: x.dtype, f32s: [], i64s: [], u8s: [] }
-        }
-        if x.is_int { return Tensor.from_i64(move out_shape, []) }
-        return Tensor.from_f32(move out_shape, [])
+        return tensor_empty_like(x, move out_shape)
     }
 
     let in_strides = compute_strides(x.shape.view_of())
-    let coords: Vec<u64> = Vec.with_capacity(rank)
-    for _ in 0u64..rank { coords.push(0u64) }
-
     if x.is_bytes() {
-        let out: Vec<u8> = Vec.with_capacity(total)
-        for _ in 0u64..total {
-            let src: u64 = 0u64
-            for d in 0u64..rank { src += (coords[d] % x.shape[d]) * in_strides[d] }
-            out.push(x.u8s[src])
-            let d = rank
-            while d > 0u64 {
-                d -= 1u64
-                coords[d] += 1u64
-                if coords[d] < out_shape[d] { break }
-                coords[d] = 0u64
+        let out = tile_typed(x.u8s.view_of(), x.shape.view_of(), out_shape.view_of(), in_strides.view_of(), total)
+        Tensor { shape: move out_shape, is_int: false, dtype: x.dtype, f32s: [], i64s: [], u8s: move out }
+    } else if x.is_int {
+        let out = tile_typed(x.i64s.view_of(), x.shape.view_of(), out_shape.view_of(), in_strides.view_of(), total)
+        Tensor.from_i64(move out_shape, move out)
+    } else {
+        let out = tile_typed(x.f32s.view_of(), x.shape.view_of(), out_shape.view_of(), in_strides.view_of(), total)
+        Tensor.from_f32(move out_shape, move out)
+    }
+}
+
+priv fn conv_transpose_1d_accum(
+    x: [f32],
+    w: [f32],
+    stride: u64,
+    dil: u64,
+    pad_l: u64,
+    mut y: [f32],
+) {
+    let l_out = y.len()
+    let k = w.len()
+    for li in 0u64..x.len() {
+        let xv = x[li]
+        let base_pos = li * stride
+        for ki in 0u64..k {
+            let pos = base_pos + ki * dil
+            if pos >= pad_l && pos < pad_l + l_out {
+                y[pos - pad_l] += xv * w[ki]
             }
         }
-        return Tensor { shape: move out_shape, is_int: false, dtype: x.dtype, f32s: [], i64s: [], u8s: move out }
     }
-    if x.is_int {
-        let out: Vec<i64> = Vec.with_capacity(total)
-        for _ in 0u64..total {
-            let src: u64 = 0u64
-            for d in 0u64..rank { src += (coords[d] % x.shape[d]) * in_strides[d] }
-            out.push(x.i64s[src])
-            let d = rank
-            while d > 0u64 {
-                d -= 1u64
-                coords[d] += 1u64
-                if coords[d] < out_shape[d] { break }
-                coords[d] = 0u64
-            }
-        }
-        return Tensor.from_i64(move out_shape, move out)
-    }
-    let out: Vec<f32> = Vec.with_capacity(total)
-    for _ in 0u64..total {
-        let src: u64 = 0u64
-        for d in 0u64..rank { src += (coords[d] % x.shape[d]) * in_strides[d] }
-        out.push(x.f32s[src])
-        let d = rank
-        while d > 0u64 {
-            d -= 1u64
-            coords[d] += 1u64
-            if coords[d] < out_shape[d] { break }
-            coords[d] = 0u64
-        }
-    }
-    Tensor.from_f32(move out_shape, move out)
 }
 
 priv fn exec_conv_transpose_1d(
@@ -435,11 +270,10 @@ priv fn exec_conv_transpose_1d(
         (l_in - 1u64) * stride + output_padding + eff_k - pad_l - pad_r
     }
     let out_total = batch * c_out * l_out
-    let out_f32: Vec<f32> = Vec.with_capacity(out_total)
-    for _ in 0u64..out_total { out_f32.push(0.0f32) }
     if out_total == 0u64 {
-        return Tensor.from_f32([batch, c_out, l_out], move out_f32)
+        return Tensor.from_f32([batch, c_out, l_out], [])
     }
+    let out_f32: Vec<f32> = Vec.filled(out_total, 0.0f32)
 
     // Fast path 1: depthwise ConvTranspose (group == c_in, c_out_g == 1)
     if g == c_in && c_out_g == 1u64 {
@@ -450,23 +284,13 @@ priv fn exec_conv_transpose_1d(
                 let x_off = x_b + c * l_in
                 let y_off = y_b + c * l_out
                 let w_off = c * k
-                for li in 0u64..l_in {
-                    let xv = x.f32s[x_off + li]
-                    let base_pos = li * stride
-                    for ki in 0u64..k {
-                        let pos = base_pos + ki * dil
-                        if pos >= pad_l && pos < pad_l + l_out {
-                            out_f32[y_off + (pos - pad_l)] += xv * w.f32s[w_off + ki]
-                        }
-                    }
-                }
+                conv_transpose_1d_accum(x.f32s.view_of()[x_off..(x_off + l_in)], w.f32s.view_of()[w_off..(w_off + k)], stride, dil, pad_l, mut out_f32.slice_mut(y_off, y_off + l_out))
             }
         }
     } else if g == 1u64 {
         // Fast path 2: group == 1 via BLAS sgemm: col[c_out*k, l_in] = W^T[c_out*k, c_in] @ X[c_in, l_in]
         let m_col = c_out * k
-        let col: Vec<f32> = Vec.with_capacity(m_col * l_in)
-        for _ in 0u64..(m_col * l_in) { col.push(0.0f32) }
+        let col: Vec<f32> = Vec.filled(m_col * l_in, 0.0f32)
         for n in 0u64..batch {
             let x_off = n * c_in * l_in
             let y_off = n * c_out * l_out
@@ -516,16 +340,7 @@ priv fn exec_conv_transpose_1d(
                         let co = gi * c_out_g + co_l
                         let y_off = y_b + co * l_out
                         let w_off = (ci * c_out_g + co_l) * k
-                        for li in 0u64..l_in {
-                            let xv = x.f32s[x_off + li]
-                            let base_pos = li * stride
-                            for ki in 0u64..k {
-                                let pos = base_pos + ki * dil
-                                if pos >= pad_l && pos < pad_l + l_out {
-                                    out_f32[y_off + (pos - pad_l)] += xv * w.f32s[w_off + ki]
-                                }
-                            }
-                        }
+                        conv_transpose_1d_accum(x.f32s.view_of()[x_off..(x_off + l_in)], w.f32s.view_of()[w_off..(w_off + k)], stride, dil, pad_l, mut out_f32.slice_mut(y_off, y_off + l_out))
                     }
                 }
             }
@@ -533,16 +348,7 @@ priv fn exec_conv_transpose_1d(
     }
 
     if b_opt is .Some(bv) {
-        for n in 0u64..batch {
-            let y_b = n * c_out * l_out
-            for co in 0u64..c_out {
-                let bias = bv.f32s[co]
-                let row = y_b + co * l_out
-                for lo in 0u64..l_out {
-                    out_f32[row + lo] += bias
-                }
-            }
-        }
+        add_conv1d_bias(mut out_f32.slice_mut(0u64, out_total), bv.f32s.view_of(), batch, c_out, l_out)
     }
     Tensor.from_f32([batch, c_out, l_out], move out_f32)
 }

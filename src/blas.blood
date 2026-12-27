@@ -19,6 +19,31 @@ priv fn fma_row(mut dst: [f32], src: [f32], scale: f32) {
     }
 }
 
+priv fn min_len9(
+    n0: u64, n1: u64, n2: u64, n3: u64, n4: u64, n5: u64, n6: u64, n7: u64, n8: u64,
+) -> u64 {
+    let n = n0
+    if n1 < n { n = n1 }
+    if n2 < n { n = n2 }
+    if n3 < n { n = n3 }
+    if n4 < n { n = n4 }
+    if n5 < n { n = n5 }
+    if n6 < n { n = n6 }
+    if n7 < n { n = n7 }
+    if n8 < n { n = n8 }
+    n
+}
+
+@derive(Copy)
+priv struct SgemmDims {
+    n: u64,
+    k: u64,
+    alpha: f32,
+    lda: u64,
+    ldb: u64,
+    ldc: u64,
+}
+
 priv fn fma_row8(
     mut dst: [f32],
     b0: [f32], a0: f32,
@@ -30,15 +55,9 @@ priv fn fma_row8(
     b6: [f32], a6: f32,
     b7: [f32], a7: f32,
 ) {
-    let n = dst.len()
-    if b0.len() < n { n = b0.len() }
-    if b1.len() < n { n = b1.len() }
-    if b2.len() < n { n = b2.len() }
-    if b3.len() < n { n = b3.len() }
-    if b4.len() < n { n = b4.len() }
-    if b5.len() < n { n = b5.len() }
-    if b6.len() < n { n = b6.len() }
-    if b7.len() < n { n = b7.len() }
+    let n = min_len9(
+        dst.len(), b0.len(), b1.len(), b2.len(), b3.len(), b4.len(), b5.len(), b6.len(), b7.len(),
+    )
     let va0 = std.simd.f32x8.splat(a0)
     let va1 = std.simd.f32x8.splat(a1)
     let va2 = std.simd.f32x8.splat(a2)
@@ -77,47 +96,42 @@ priv fn fma_row8(
 priv fn sgemm_nn_slice(
     row_start: u64,
     rows: u64,
-    n: u64,
-    k: u64,
-    alpha: f32,
+    d: SgemmDims,
     a: [f32],
-    lda: u64,
     b: [f32],
-    ldb: u64,
     mut c: [f32],
-    ldc: u64,
 ) {
     let tile_k: u64 = 32u64
     let tile_n: u64 = 128u64
     let p0: u64 = 0u64
-    while p0 < k {
-        let p_end = if p0 + tile_k < k { p0 + tile_k } else { k }
+    while p0 < d.k {
+        let p_end = if p0 + tile_k < d.k { p0 + tile_k } else { d.k }
         let j0: u64 = 0u64
-        while j0 < n {
-            let j_end = if j0 + tile_n < n { j0 + tile_n } else { n }
+        while j0 < d.n {
+            let j_end = if j0 + tile_n < d.n { j0 + tile_n } else { d.n }
             let len_j = j_end - j0
             for li in 0u64..rows {
-                let a_row = (row_start + li) * lda
-                let c_start = li * ldc + j0
-                let c_stop = li * ldc + j_end
+                let a_row = (row_start + li) * d.lda
+                let c_start = li * d.ldc + j0
+                let c_stop = li * d.ldc + j_end
                 let p = p0
                 while p + 8u64 <= p_end {
                     fma_row8(
                         mut c[c_start..c_stop],
-                        b[(p * ldb + j0)..(p * ldb + j0 + len_j)], alpha * a[a_row + p],
-                        b[((p + 1u64) * ldb + j0)..((p + 1u64) * ldb + j0 + len_j)], alpha * a[a_row + p + 1u64],
-                        b[((p + 2u64) * ldb + j0)..((p + 2u64) * ldb + j0 + len_j)], alpha * a[a_row + p + 2u64],
-                        b[((p + 3u64) * ldb + j0)..((p + 3u64) * ldb + j0 + len_j)], alpha * a[a_row + p + 3u64],
-                        b[((p + 4u64) * ldb + j0)..((p + 4u64) * ldb + j0 + len_j)], alpha * a[a_row + p + 4u64],
-                        b[((p + 5u64) * ldb + j0)..((p + 5u64) * ldb + j0 + len_j)], alpha * a[a_row + p + 5u64],
-                        b[((p + 6u64) * ldb + j0)..((p + 6u64) * ldb + j0 + len_j)], alpha * a[a_row + p + 6u64],
-                        b[((p + 7u64) * ldb + j0)..((p + 7u64) * ldb + j0 + len_j)], alpha * a[a_row + p + 7u64],
+                        b[(p * d.ldb + j0)..(p * d.ldb + j0 + len_j)], d.alpha * a[a_row + p],
+                        b[((p + 1u64) * d.ldb + j0)..((p + 1u64) * d.ldb + j0 + len_j)], d.alpha * a[a_row + p + 1u64],
+                        b[((p + 2u64) * d.ldb + j0)..((p + 2u64) * d.ldb + j0 + len_j)], d.alpha * a[a_row + p + 2u64],
+                        b[((p + 3u64) * d.ldb + j0)..((p + 3u64) * d.ldb + j0 + len_j)], d.alpha * a[a_row + p + 3u64],
+                        b[((p + 4u64) * d.ldb + j0)..((p + 4u64) * d.ldb + j0 + len_j)], d.alpha * a[a_row + p + 4u64],
+                        b[((p + 5u64) * d.ldb + j0)..((p + 5u64) * d.ldb + j0 + len_j)], d.alpha * a[a_row + p + 5u64],
+                        b[((p + 6u64) * d.ldb + j0)..((p + 6u64) * d.ldb + j0 + len_j)], d.alpha * a[a_row + p + 6u64],
+                        b[((p + 7u64) * d.ldb + j0)..((p + 7u64) * d.ldb + j0 + len_j)], d.alpha * a[a_row + p + 7u64],
                     )
                     p += 8u64
                 }
                 while p < p_end {
-                    let av = alpha * a[a_row + p]
-                    let b_s = p * ldb + j0
+                    let av = d.alpha * a[a_row + p]
+                    let b_s = p * d.ldb + j0
                     fma_row(mut c[c_start..c_stop], b[b_s..(b_s + len_j)], av)
                     p += 1u64
                 }
@@ -131,47 +145,42 @@ priv fn sgemm_nn_slice(
 priv fn sgemm_tn_slice(
     row_start: u64,
     rows: u64,
-    n: u64,
-    k: u64,
-    alpha: f32,
+    d: SgemmDims,
     a: [f32],
-    lda: u64,
     b: [f32],
-    ldb: u64,
     mut c: [f32],
-    ldc: u64,
 ) {
     let tile_k: u64 = 32u64
     let tile_n: u64 = 128u64
     let p0: u64 = 0u64
-    while p0 < k {
-        let p_end = if p0 + tile_k < k { p0 + tile_k } else { k }
+    while p0 < d.k {
+        let p_end = if p0 + tile_k < d.k { p0 + tile_k } else { d.k }
         let j0: u64 = 0u64
-        while j0 < n {
-            let j_end = if j0 + tile_n < n { j0 + tile_n } else { n }
+        while j0 < d.n {
+            let j_end = if j0 + tile_n < d.n { j0 + tile_n } else { d.n }
             let len_j = j_end - j0
             for li in 0u64..rows {
                 let gi = row_start + li
-                let c_start = li * ldc + j0
-                let c_stop = li * ldc + j_end
+                let c_start = li * d.ldc + j0
+                let c_stop = li * d.ldc + j_end
                 let p = p0
                 while p + 8u64 <= p_end {
                     fma_row8(
                         mut c[c_start..c_stop],
-                        b[(p * ldb + j0)..(p * ldb + j0 + len_j)], alpha * a[p * lda + gi],
-                        b[((p + 1u64) * ldb + j0)..((p + 1u64) * ldb + j0 + len_j)], alpha * a[(p + 1u64) * lda + gi],
-                        b[((p + 2u64) * ldb + j0)..((p + 2u64) * ldb + j0 + len_j)], alpha * a[(p + 2u64) * lda + gi],
-                        b[((p + 3u64) * ldb + j0)..((p + 3u64) * ldb + j0 + len_j)], alpha * a[(p + 3u64) * lda + gi],
-                        b[((p + 4u64) * ldb + j0)..((p + 4u64) * ldb + j0 + len_j)], alpha * a[(p + 4u64) * lda + gi],
-                        b[((p + 5u64) * ldb + j0)..((p + 5u64) * ldb + j0 + len_j)], alpha * a[(p + 5u64) * lda + gi],
-                        b[((p + 6u64) * ldb + j0)..((p + 6u64) * ldb + j0 + len_j)], alpha * a[(p + 6u64) * lda + gi],
-                        b[((p + 7u64) * ldb + j0)..((p + 7u64) * ldb + j0 + len_j)], alpha * a[(p + 7u64) * lda + gi],
+                        b[(p * d.ldb + j0)..(p * d.ldb + j0 + len_j)], d.alpha * a[p * d.lda + gi],
+                        b[((p + 1u64) * d.ldb + j0)..((p + 1u64) * d.ldb + j0 + len_j)], d.alpha * a[(p + 1u64) * d.lda + gi],
+                        b[((p + 2u64) * d.ldb + j0)..((p + 2u64) * d.ldb + j0 + len_j)], d.alpha * a[(p + 2u64) * d.lda + gi],
+                        b[((p + 3u64) * d.ldb + j0)..((p + 3u64) * d.ldb + j0 + len_j)], d.alpha * a[(p + 3u64) * d.lda + gi],
+                        b[((p + 4u64) * d.ldb + j0)..((p + 4u64) * d.ldb + j0 + len_j)], d.alpha * a[(p + 4u64) * d.lda + gi],
+                        b[((p + 5u64) * d.ldb + j0)..((p + 5u64) * d.ldb + j0 + len_j)], d.alpha * a[(p + 5u64) * d.lda + gi],
+                        b[((p + 6u64) * d.ldb + j0)..((p + 6u64) * d.ldb + j0 + len_j)], d.alpha * a[(p + 6u64) * d.lda + gi],
+                        b[((p + 7u64) * d.ldb + j0)..((p + 7u64) * d.ldb + j0 + len_j)], d.alpha * a[(p + 7u64) * d.lda + gi],
                     )
                     p += 8u64
                 }
                 while p < p_end {
-                    let av = alpha * a[p * lda + gi]
-                    let b_s = p * ldb + j0
+                    let av = d.alpha * a[p * d.lda + gi]
+                    let b_s = p * d.ldb + j0
                     fma_row(mut c[c_start..c_stop], b[b_s..(b_s + len_j)], av)
                     p += 1u64
                 }
@@ -271,16 +280,17 @@ priv fn sgemv_nt_cols(
 priv fn sgemm_nt_slice(
     row_start: u64,
     rows: u64,
-    n: u64,
-    k: u64,
-    alpha: f32,
+    d: SgemmDims,
     a: [f32],
-    lda: u64,
     b: [f32],
-    ldb: u64,
     mut c: [f32],
-    ldc: u64,
 ) {
+    let n = d.n
+    let k = d.k
+    let alpha = d.alpha
+    let lda = d.lda
+    let ldb = d.ldb
+    let ldc = d.ldc
     for li in 0u64..rows {
         let c_row = li * ldc
         let a_row = (row_start + li) * lda
@@ -289,6 +299,44 @@ priv fn sgemm_nt_slice(
             let b_row = j * ldb
             let acc = dot_f32_row(a_slice, b[b_row..(b_row + k)])
             c[c_row + j] += alpha * acc
+        }
+    }
+}
+
+priv fn sgemm_seq_kernel(
+    trans_a: blas.Transpose,
+    trans_b: blas.Transpose,
+    m: u64,
+    d: SgemmDims,
+    a: [f32],
+    b: [f32],
+    mut c: [f32],
+) {
+    if trans_a == .NoTrans && trans_b == .NoTrans {
+        sgemm_nn_slice(0u64, m, d, a, b, mut c)
+        return
+    }
+    if trans_a == .NoTrans && trans_b == .Trans {
+        sgemm_nt_slice(0u64, m, d, a, b, mut c)
+        return
+    }
+    if trans_a == .Trans && trans_b == .NoTrans {
+        sgemm_tn_slice(0u64, m, d, a, b, mut c)
+        return
+    }
+    // General fallback for Trans x Trans
+    let (as_i, as_p) = if trans_a == .NoTrans { (d.lda, 1u64) } else { (1u64, d.lda) }
+    let (bs_p, bs_j) = if trans_b == .NoTrans { (d.ldb, 1u64) } else { (1u64, d.ldb) }
+    for i in 0u64..m {
+        let c_row = i * d.ldc
+        let a_base = i * as_i
+        for j in 0u64..d.n {
+            let acc: f32 = 0.0f32
+            let b_base = j * bs_j
+            for p in 0u64..d.k {
+                acc += a[a_base + p * as_p] * b[b_base + p * bs_p]
+            }
+            c[c_row + j] += d.alpha * acc
         }
     }
 }
@@ -468,35 +516,8 @@ pub layer FastBlas: blas.Blas {
         if m == 0u64 || n == 0u64 { return }
         blas.scale_or_zero_matrix_f32(m, n, beta, mut c, ldc)?
         if alpha == 0.0f32 || k == 0u64 { return }
-
-        if trans_a == .NoTrans && trans_b == .NoTrans {
-            sgemm_nn_slice(0u64, m, n, k, alpha, a, lda, b, ldb, mut c, ldc)
-            return
-        }
-        if trans_a == .NoTrans && trans_b == .Trans {
-            sgemm_nt_slice(0u64, m, n, k, alpha, a, lda, b, ldb, mut c, ldc)
-            return
-        }
-        if trans_a == .Trans && trans_b == .NoTrans {
-            sgemm_tn_slice(0u64, m, n, k, alpha, a, lda, b, ldb, mut c, ldc)
-            return
-        }
-
-        // General fallback for Trans x Trans
-        let (as_i, as_p) = if trans_a == .NoTrans { (lda, 1u64) } else { (1u64, lda) }
-        let (bs_p, bs_j) = if trans_b == .NoTrans { (ldb, 1u64) } else { (1u64, ldb) }
-        for i in 0u64..m {
-            let c_row = i * ldc
-            let a_base = i * as_i
-            for j in 0u64..n {
-                let acc: f32 = 0.0f32
-                let b_base = j * bs_j
-                for p in 0u64..k {
-                    acc += a[a_base + p * as_p] * b[b_base + p * bs_p]
-                }
-                c[c_row + j] += alpha * acc
-            }
-        }
+        let dims = SgemmDims { n, k, alpha, lda, ldb, ldc }
+        sgemm_seq_kernel(trans_a, trans_b, m, dims, a, b, mut c)
     }
 
     fn dgemm(
@@ -635,13 +656,14 @@ pub layer ParBlas: blas.Blas needs { std.tasks.Tasks } {
             }
         }
 
+        let dims = SgemmDims { n, k, alpha, lda, ldb, ldc }
         let par_ok = w > 1u64 && m >= 2u64 && ldc > 0u64 && m * n * k >= 500_000u64 && c.len() >= m * ldc
         if par_ok && trans_a == .NoTrans && trans_b == .NoTrans {
             let chunk_rows = (m + w - 1u64) / w
             std.tasks.par_for_chunks_mut(mut c[0u64..(m * ldc)], chunk_rows * ldc) { ci, mut c_chunk =>
                 let r_start = ci * chunk_rows
                 let r_here = c_chunk.len() / ldc
-                sgemm_nn_slice(r_start, r_here, n, k, alpha, a, lda, b, ldb, mut c_chunk, ldc)
+                sgemm_nn_slice(r_start, r_here, dims, a, b, mut c_chunk)
             }
             return
         }
@@ -650,7 +672,7 @@ pub layer ParBlas: blas.Blas needs { std.tasks.Tasks } {
             std.tasks.par_for_chunks_mut(mut c[0u64..(m * ldc)], chunk_rows * ldc) { ci, mut c_chunk =>
                 let r_start = ci * chunk_rows
                 let r_here = c_chunk.len() / ldc
-                sgemm_tn_slice(r_start, r_here, n, k, alpha, a, lda, b, ldb, mut c_chunk, ldc)
+                sgemm_tn_slice(r_start, r_here, dims, a, b, mut c_chunk)
             }
             return
         }
@@ -659,26 +681,12 @@ pub layer ParBlas: blas.Blas needs { std.tasks.Tasks } {
             std.tasks.par_for_chunks_mut(mut c[0u64..(m * ldc)], chunk_rows * ldc) { ci, mut c_chunk =>
                 let r_start = ci * chunk_rows
                 let r_here = c_chunk.len() / ldc
-                sgemm_nt_slice(r_start, r_here, n, k, alpha, a, lda, b, ldb, mut c_chunk, ldc)
+                sgemm_nt_slice(r_start, r_here, dims, a, b, mut c_chunk)
             }
             return
         }
 
-        if trans_a == .NoTrans && trans_b == .NoTrans {
-            sgemm_nn_slice(0u64, m, n, k, alpha, a, lda, b, ldb, mut c, ldc)
-            return
-        }
-        if trans_a == .NoTrans && trans_b == .Trans {
-            sgemm_nt_slice(0u64, m, n, k, alpha, a, lda, b, ldb, mut c, ldc)
-            return
-        }
-        if trans_a == .Trans && trans_b == .NoTrans {
-            sgemm_tn_slice(0u64, m, n, k, alpha, a, lda, b, ldb, mut c, ldc)
-            return
-        }
-        provide { FastBlas } {
-            blas.Blas.sgemm(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, 1.0f32, mut c, ldc)?
-        }
+        sgemm_seq_kernel(trans_a, trans_b, m, dims, a, b, mut c)
     }
     fn dgemm(
         trans_a: blas.Transpose,

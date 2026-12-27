@@ -180,15 +180,9 @@ priv fn mac_i32_row8_i8(
     b6: [u8], a6: i32,
     b7: [u8], a7: i32,
 ) {
-    let n = dst.len()
-    if b0.len() < n { n = b0.len() }
-    if b1.len() < n { n = b1.len() }
-    if b2.len() < n { n = b2.len() }
-    if b3.len() < n { n = b3.len() }
-    if b4.len() < n { n = b4.len() }
-    if b5.len() < n { n = b5.len() }
-    if b6.len() < n { n = b6.len() }
-    if b7.len() < n { n = b7.len() }
+    let n = min_len9(
+        dst.len(), b0.len(), b1.len(), b2.len(), b3.len(), b4.len(), b5.len(), b6.len(), b7.len(),
+    )
     for j in 0u64..n {
         let acc = dst[j].wrapping_add(a0.wrapping_mul(b0[j].to_i8().to_i32()))
         acc = acc.wrapping_add(a1.wrapping_mul(b1[j].to_i8().to_i32()))
@@ -226,15 +220,9 @@ priv fn mac_i32_row8_i32(
     b6: [i32], a6: i32,
     b7: [i32], a7: i32,
 ) {
-    let n = dst.len()
-    if b0.len() < n { n = b0.len() }
-    if b1.len() < n { n = b1.len() }
-    if b2.len() < n { n = b2.len() }
-    if b3.len() < n { n = b3.len() }
-    if b4.len() < n { n = b4.len() }
-    if b5.len() < n { n = b5.len() }
-    if b6.len() < n { n = b6.len() }
-    if b7.len() < n { n = b7.len() }
+    let n = min_len9(
+        dst.len(), b0.len(), b1.len(), b2.len(), b3.len(), b4.len(), b5.len(), b6.len(), b7.len(),
+    )
     for j in 0u64..n {
         let acc = dst[j].wrapping_add(a0.wrapping_mul(b0[j]))
         acc = acc.wrapping_add(a1.wrapping_mul(b1[j]))
@@ -510,28 +498,187 @@ priv fn usdot_1x1(a_u8: [u8], a_off: u64, b_t: [u8], b_off: u64, k: u64) -> i32 
     sum
 }
 
-/// Computes `C[row_start..row_start+rows, 0..n]` where `A` is `[M, K]` u8 and `B_T` is `[N, K]` i8.
-priv fn usdot_packed_rows(
-    row_start: u64,
-    rows: u64,
-    n: u64,
-    k: u64,
-    a_u8: [u8],
-    b_t: [u8],
+@derive(Copy)
+priv struct UsdotZpCfg {
     azp_per_row: bool,
     azp_scalar: i32,
-    azp_rows: [i32],
-    col_sums: [i32],
     bzp_per_col: bool,
     bzp_scalar: i32,
-    bzp_cols: [i32],
-    row_sums: [i32],
+}
+
+@derive(Copy)
+priv struct Usdot2x4 {
+    s00: i32, s01: i32, s02: i32, s03: i32,
+    s10: i32, s11: i32, s12: i32, s13: i32,
+}
+
+@derive(Copy)
+priv struct Usdot1x4 {
+    s0: i32, s1: i32, s2: i32, s3: i32,
+}
+
+priv struct DepthwiseConv1dCfg {
+    l_in: u64,
+    l_out: u64,
+    k: u64,
+    stride: u64,
+    pad_l: u64,
+    dil: u64,
+    x_b: u64,
+    x_signed: bool,
+    xzp: i32,
+    w_signed: bool,
+    wzp: i32,
+}
+
+/// 2 rows x 4 columns register-blocked `u8x32.usdot` micro-kernel (fits cleanly in 16 YMM regs).
+priv fn usdot_2x4(
+    a_u8: [u8],
+    a0_off: u64,
+    a1_off: u64,
+    b_t: [u8],
+    b0_off: u64,
+    b1_off: u64,
+    b2_off: u64,
+    b3_off: u64,
+    k: u64,
+) -> Usdot2x4 {
+    let acc00 = std.simd.i32x8.splat(0i32)
+    let acc01 = std.simd.i32x8.splat(0i32)
+    let acc02 = std.simd.i32x8.splat(0i32)
+    let acc03 = std.simd.i32x8.splat(0i32)
+    let acc10 = std.simd.i32x8.splat(0i32)
+    let acc11 = std.simd.i32x8.splat(0i32)
+    let acc12 = std.simd.i32x8.splat(0i32)
+    let acc13 = std.simd.i32x8.splat(0i32)
+    let p: u64 = 0u64
+    while p + 64u64 <= k {
+        let va0a = std.simd.u8x32.load(a_u8, a0_off + p)
+        let va1a = std.simd.u8x32.load(a_u8, a1_off + p)
+        let vb0a = std.simd.i8x32.load(b_t, b0_off + p)
+        acc00 = std.simd.u8x32.usdot(acc00, va0a, vb0a)
+        acc10 = std.simd.u8x32.usdot(acc10, va1a, vb0a)
+        let vb1a = std.simd.i8x32.load(b_t, b1_off + p)
+        acc01 = std.simd.u8x32.usdot(acc01, va0a, vb1a)
+        acc11 = std.simd.u8x32.usdot(acc11, va1a, vb1a)
+        let vb2a = std.simd.i8x32.load(b_t, b2_off + p)
+        acc02 = std.simd.u8x32.usdot(acc02, va0a, vb2a)
+        acc12 = std.simd.u8x32.usdot(acc12, va1a, vb2a)
+        let vb3a = std.simd.i8x32.load(b_t, b3_off + p)
+        acc03 = std.simd.u8x32.usdot(acc03, va0a, vb3a)
+        acc13 = std.simd.u8x32.usdot(acc13, va1a, vb3a)
+
+        let p2 = p + 32u64
+        let va0b = std.simd.u8x32.load(a_u8, a0_off + p2)
+        let va1b = std.simd.u8x32.load(a_u8, a1_off + p2)
+        let vb0b = std.simd.i8x32.load(b_t, b0_off + p2)
+        acc00 = std.simd.u8x32.usdot(acc00, va0b, vb0b)
+        acc10 = std.simd.u8x32.usdot(acc10, va1b, vb0b)
+        let vb1b = std.simd.i8x32.load(b_t, b1_off + p2)
+        acc01 = std.simd.u8x32.usdot(acc01, va0b, vb1b)
+        acc11 = std.simd.u8x32.usdot(acc11, va1b, vb1b)
+        let vb2b = std.simd.i8x32.load(b_t, b2_off + p2)
+        acc02 = std.simd.u8x32.usdot(acc02, va0b, vb2b)
+        acc12 = std.simd.u8x32.usdot(acc12, va1b, vb2b)
+        let vb3b = std.simd.i8x32.load(b_t, b3_off + p2)
+        acc03 = std.simd.u8x32.usdot(acc03, va0b, vb3b)
+        acc13 = std.simd.u8x32.usdot(acc13, va1b, vb3b)
+        p += 64u64
+    }
+    while p + 32u64 <= k {
+        let va0 = std.simd.u8x32.load(a_u8, a0_off + p)
+        let va1 = std.simd.u8x32.load(a_u8, a1_off + p)
+        let vb0 = std.simd.i8x32.load(b_t, b0_off + p)
+        acc00 = std.simd.u8x32.usdot(acc00, va0, vb0)
+        acc10 = std.simd.u8x32.usdot(acc10, va1, vb0)
+        let vb1 = std.simd.i8x32.load(b_t, b1_off + p)
+        acc01 = std.simd.u8x32.usdot(acc01, va0, vb1)
+        acc11 = std.simd.u8x32.usdot(acc11, va1, vb1)
+        let vb2 = std.simd.i8x32.load(b_t, b2_off + p)
+        acc02 = std.simd.u8x32.usdot(acc02, va0, vb2)
+        acc12 = std.simd.u8x32.usdot(acc12, va1, vb2)
+        let vb3 = std.simd.i8x32.load(b_t, b3_off + p)
+        acc03 = std.simd.u8x32.usdot(acc03, va0, vb3)
+        acc13 = std.simd.u8x32.usdot(acc13, va1, vb3)
+        p += 32u64
+    }
+    let s00 = std.simd.i32x8.reduce_add(acc00)
+    let s01 = std.simd.i32x8.reduce_add(acc01)
+    let s02 = std.simd.i32x8.reduce_add(acc02)
+    let s03 = std.simd.i32x8.reduce_add(acc03)
+    let s10 = std.simd.i32x8.reduce_add(acc10)
+    let s11 = std.simd.i32x8.reduce_add(acc11)
+    let s12 = std.simd.i32x8.reduce_add(acc12)
+    let s13 = std.simd.i32x8.reduce_add(acc13)
+    while p < k {
+        let x0 = a_u8[a0_off + p].to_i32()
+        let x1 = a_u8[a1_off + p].to_i32()
+        let w0 = b_t[b0_off + p].to_i8().to_i32()
+        let w1 = b_t[b1_off + p].to_i8().to_i32()
+        let w2 = b_t[b2_off + p].to_i8().to_i32()
+        let w3 = b_t[b3_off + p].to_i8().to_i32()
+        s00 = s00.wrapping_add(x0.wrapping_mul(w0))
+        s01 = s01.wrapping_add(x0.wrapping_mul(w1))
+        s02 = s02.wrapping_add(x0.wrapping_mul(w2))
+        s03 = s03.wrapping_add(x0.wrapping_mul(w3))
+        s10 = s10.wrapping_add(x1.wrapping_mul(w0))
+        s11 = s11.wrapping_add(x1.wrapping_mul(w1))
+        s12 = s12.wrapping_add(x1.wrapping_mul(w2))
+        s13 = s13.wrapping_add(x1.wrapping_mul(w3))
+        p += 1u64
+    }
+    Usdot2x4 { s00, s01, s02, s03, s10, s11, s12, s13 }
+}
+
+/// 1 row x 4 columns `u8x32.usdot` micro-kernel.
+priv fn usdot_1x4(
+    a_u8: [u8],
+    a0_off: u64,
+    b_t: [u8],
+    b0_off: u64,
+    b1_off: u64,
+    b2_off: u64,
+    b3_off: u64,
+    k: u64,
+) -> Usdot1x4 {
+    let acc0 = std.simd.i32x8.splat(0i32)
+    let acc1 = std.simd.i32x8.splat(0i32)
+    let acc2 = std.simd.i32x8.splat(0i32)
+    let acc3 = std.simd.i32x8.splat(0i32)
+    let p: u64 = 0u64
+    while p + 32u64 <= k {
+        let va = std.simd.u8x32.load(a_u8, a0_off + p)
+        acc0 = std.simd.u8x32.usdot(acc0, va, std.simd.i8x32.load(b_t, b0_off + p))
+        acc1 = std.simd.u8x32.usdot(acc1, va, std.simd.i8x32.load(b_t, b1_off + p))
+        acc2 = std.simd.u8x32.usdot(acc2, va, std.simd.i8x32.load(b_t, b2_off + p))
+        acc3 = std.simd.u8x32.usdot(acc3, va, std.simd.i8x32.load(b_t, b3_off + p))
+        p += 32u64
+    }
+    let s0 = std.simd.i32x8.reduce_add(acc0)
+    let s1 = std.simd.i32x8.reduce_add(acc1)
+    let s2 = std.simd.i32x8.reduce_add(acc2)
+    let s3 = std.simd.i32x8.reduce_add(acc3)
+    while p < k {
+        let x0 = a_u8[a0_off + p].to_i32()
+        s0 = s0.wrapping_add(x0.wrapping_mul(b_t[b0_off + p].to_i8().to_i32()))
+        s1 = s1.wrapping_add(x0.wrapping_mul(b_t[b1_off + p].to_i8().to_i32()))
+        s2 = s2.wrapping_add(x0.wrapping_mul(b_t[b2_off + p].to_i8().to_i32()))
+        s3 = s3.wrapping_add(x0.wrapping_mul(b_t[b3_off + p].to_i8().to_i32()))
+        p += 1u64
+    }
+    Usdot1x4 { s0, s1, s2, s3 }
+}
+
+/// Computes `C[row_start..row_start+rows, 0..n]` where `A` is `[M, K]` u8 and `B_T` is `[N, K]` i8.
+priv fn usdot_packed_rows(
+    row_start: u64, rows: u64, n: u64, k: u64,
+    a_u8: [u8], b_t: [u8], zp: UsdotZpCfg,
+    azp_rows: [i32], col_sums: [i32], bzp_cols: [i32], row_sums: [i32],
     mut c_out: [i32],
 ) {
     let k_i32 = k.to_i32()
-    let has_bzp = bzp_per_col || bzp_scalar != 0i32
+    let has_bzp = zp.bzp_per_col || zp.bzp_scalar != 0i32
     let li: u64 = 0u64
-    // 2 rows x 4 columns register-blocked `u8x32.usdot` micro-kernel (fits cleanly in 16 YMM regs).
     while li + 2u64 <= rows {
         let r0 = row_start + li
         let r1 = r0 + 1u64
@@ -539,114 +686,31 @@ priv fn usdot_packed_rows(
         let a1_off = r1 * k
         let c0_off = li * n
         let c1_off = (li + 1u64) * n
-        let za0 = if azp_per_row { azp_rows[r0] } else { azp_scalar }
-        let za1 = if azp_per_row { azp_rows[r1] } else { azp_scalar }
+        let za0 = if zp.azp_per_row { azp_rows[r0] } else { zp.azp_scalar }
+        let za1 = if zp.azp_per_row { azp_rows[r1] } else { zp.azp_scalar }
         let rs0 = if has_bzp { row_sums[r0] } else { 0i32 }
         let rs1 = if has_bzp { row_sums[r1] } else { 0i32 }
 
         let j: u64 = 0u64
         while j + 4u64 <= n {
-            let b0_off = j * k
-            let b1_off = (j + 1u64) * k
-            let b2_off = (j + 2u64) * k
-            let b3_off = (j + 3u64) * k
-            let acc00 = std.simd.i32x8.splat(0i32)
-            let acc01 = std.simd.i32x8.splat(0i32)
-            let acc02 = std.simd.i32x8.splat(0i32)
-            let acc03 = std.simd.i32x8.splat(0i32)
-            let acc10 = std.simd.i32x8.splat(0i32)
-            let acc11 = std.simd.i32x8.splat(0i32)
-            let acc12 = std.simd.i32x8.splat(0i32)
-            let acc13 = std.simd.i32x8.splat(0i32)
-            let p: u64 = 0u64
-            while p + 64u64 <= k {
-                let va0a = std.simd.u8x32.load(a_u8, a0_off + p)
-                let va1a = std.simd.u8x32.load(a_u8, a1_off + p)
-                let vb0a = std.simd.i8x32.load(b_t, b0_off + p)
-                acc00 = std.simd.u8x32.usdot(acc00, va0a, vb0a)
-                acc10 = std.simd.u8x32.usdot(acc10, va1a, vb0a)
-                let vb1a = std.simd.i8x32.load(b_t, b1_off + p)
-                acc01 = std.simd.u8x32.usdot(acc01, va0a, vb1a)
-                acc11 = std.simd.u8x32.usdot(acc11, va1a, vb1a)
-                let vb2a = std.simd.i8x32.load(b_t, b2_off + p)
-                acc02 = std.simd.u8x32.usdot(acc02, va0a, vb2a)
-                acc12 = std.simd.u8x32.usdot(acc12, va1a, vb2a)
-                let vb3a = std.simd.i8x32.load(b_t, b3_off + p)
-                acc03 = std.simd.u8x32.usdot(acc03, va0a, vb3a)
-                acc13 = std.simd.u8x32.usdot(acc13, va1a, vb3a)
-
-                let p2 = p + 32u64
-                let va0b = std.simd.u8x32.load(a_u8, a0_off + p2)
-                let va1b = std.simd.u8x32.load(a_u8, a1_off + p2)
-                let vb0b = std.simd.i8x32.load(b_t, b0_off + p2)
-                acc00 = std.simd.u8x32.usdot(acc00, va0b, vb0b)
-                acc10 = std.simd.u8x32.usdot(acc10, va1b, vb0b)
-                let vb1b = std.simd.i8x32.load(b_t, b1_off + p2)
-                acc01 = std.simd.u8x32.usdot(acc01, va0b, vb1b)
-                acc11 = std.simd.u8x32.usdot(acc11, va1b, vb1b)
-                let vb2b = std.simd.i8x32.load(b_t, b2_off + p2)
-                acc02 = std.simd.u8x32.usdot(acc02, va0b, vb2b)
-                acc12 = std.simd.u8x32.usdot(acc12, va1b, vb2b)
-                let vb3b = std.simd.i8x32.load(b_t, b3_off + p2)
-                acc03 = std.simd.u8x32.usdot(acc03, va0b, vb3b)
-                acc13 = std.simd.u8x32.usdot(acc13, va1b, vb3b)
-                p += 64u64
-            }
-            while p + 32u64 <= k {
-                let va0 = std.simd.u8x32.load(a_u8, a0_off + p)
-                let va1 = std.simd.u8x32.load(a_u8, a1_off + p)
-                let vb0 = std.simd.i8x32.load(b_t, b0_off + p)
-                acc00 = std.simd.u8x32.usdot(acc00, va0, vb0)
-                acc10 = std.simd.u8x32.usdot(acc10, va1, vb0)
-                let vb1 = std.simd.i8x32.load(b_t, b1_off + p)
-                acc01 = std.simd.u8x32.usdot(acc01, va0, vb1)
-                acc11 = std.simd.u8x32.usdot(acc11, va1, vb1)
-                let vb2 = std.simd.i8x32.load(b_t, b2_off + p)
-                acc02 = std.simd.u8x32.usdot(acc02, va0, vb2)
-                acc12 = std.simd.u8x32.usdot(acc12, va1, vb2)
-                let vb3 = std.simd.i8x32.load(b_t, b3_off + p)
-                acc03 = std.simd.u8x32.usdot(acc03, va0, vb3)
-                acc13 = std.simd.u8x32.usdot(acc13, va1, vb3)
-                p += 32u64
-            }
-            let s00 = std.simd.i32x8.reduce_add(acc00)
-            let s01 = std.simd.i32x8.reduce_add(acc01)
-            let s02 = std.simd.i32x8.reduce_add(acc02)
-            let s03 = std.simd.i32x8.reduce_add(acc03)
-            let s10 = std.simd.i32x8.reduce_add(acc10)
-            let s11 = std.simd.i32x8.reduce_add(acc11)
-            let s12 = std.simd.i32x8.reduce_add(acc12)
-            let s13 = std.simd.i32x8.reduce_add(acc13)
-            while p < k {
-                let x0 = a_u8[a0_off + p].to_i32()
-                let x1 = a_u8[a1_off + p].to_i32()
-                let w0 = b_t[b0_off + p].to_i8().to_i32()
-                let w1 = b_t[b1_off + p].to_i8().to_i32()
-                let w2 = b_t[b2_off + p].to_i8().to_i32()
-                let w3 = b_t[b3_off + p].to_i8().to_i32()
-                s00 = s00.wrapping_add(x0.wrapping_mul(w0))
-                s01 = s01.wrapping_add(x0.wrapping_mul(w1))
-                s02 = s02.wrapping_add(x0.wrapping_mul(w2))
-                s03 = s03.wrapping_add(x0.wrapping_mul(w3))
-                s10 = s10.wrapping_add(x1.wrapping_mul(w0))
-                s11 = s11.wrapping_add(x1.wrapping_mul(w1))
-                s12 = s12.wrapping_add(x1.wrapping_mul(w2))
-                s13 = s13.wrapping_add(x1.wrapping_mul(w3))
-                p += 1u64
-            }
-            s00 -= za0 * col_sums[j]
-            s01 -= za0 * col_sums[j + 1u64]
-            s02 -= za0 * col_sums[j + 2u64]
-            s03 -= za0 * col_sums[j + 3u64]
-            s10 -= za1 * col_sums[j]
-            s11 -= za1 * col_sums[j + 1u64]
-            s12 -= za1 * col_sums[j + 2u64]
-            s13 -= za1 * col_sums[j + 3u64]
+            let r = usdot_2x4(
+                a_u8, a0_off, a1_off,
+                b_t, j * k, (j + 1u64) * k, (j + 2u64) * k, (j + 3u64) * k,
+                k,
+            )
+            let s00 = r.s00 - za0 * col_sums[j]
+            let s01 = r.s01 - za0 * col_sums[j + 1u64]
+            let s02 = r.s02 - za0 * col_sums[j + 2u64]
+            let s03 = r.s03 - za0 * col_sums[j + 3u64]
+            let s10 = r.s10 - za1 * col_sums[j]
+            let s11 = r.s11 - za1 * col_sums[j + 1u64]
+            let s12 = r.s12 - za1 * col_sums[j + 2u64]
+            let s13 = r.s13 - za1 * col_sums[j + 3u64]
             if has_bzp {
-                let zb0 = if bzp_per_col { bzp_cols[j] } else { bzp_scalar }
-                let zb1 = if bzp_per_col { bzp_cols[j + 1u64] } else { bzp_scalar }
-                let zb2 = if bzp_per_col { bzp_cols[j + 2u64] } else { bzp_scalar }
-                let zb3 = if bzp_per_col { bzp_cols[j + 3u64] } else { bzp_scalar }
+                let zb0 = if zp.bzp_per_col { bzp_cols[j] } else { zp.bzp_scalar }
+                let zb1 = if zp.bzp_per_col { bzp_cols[j + 1u64] } else { zp.bzp_scalar }
+                let zb2 = if zp.bzp_per_col { bzp_cols[j + 2u64] } else { zp.bzp_scalar }
+                let zb3 = if zp.bzp_per_col { bzp_cols[j + 3u64] } else { zp.bzp_scalar }
                 s00 += (k_i32 * za0 - rs0) * zb0
                 s01 += (k_i32 * za0 - rs0) * zb1
                 s02 += (k_i32 * za0 - rs0) * zb2
@@ -671,7 +735,7 @@ priv fn usdot_packed_rows(
             let s0 = usdot_1x1(a_u8, a0_off, b_t, b_off, k) - za0 * col_sums[j]
             let s1 = usdot_1x1(a_u8, a1_off, b_t, b_off, k) - za1 * col_sums[j]
             if has_bzp {
-                let zb = if bzp_per_col { bzp_cols[j] } else { bzp_scalar }
+                let zb = if zp.bzp_per_col { bzp_cols[j] } else { zp.bzp_scalar }
                 s0 += (k_i32 * za0 - rs0) * zb
                 s1 += (k_i32 * za1 - rs1) * zb
             }
@@ -685,48 +749,24 @@ priv fn usdot_packed_rows(
         let r0 = row_start + li
         let a0_off = r0 * k
         let c0_off = li * n
-        let za0 = if azp_per_row { azp_rows[r0] } else { azp_scalar }
+        let za0 = if zp.azp_per_row { azp_rows[r0] } else { zp.azp_scalar }
         let rs0 = if has_bzp { row_sums[r0] } else { 0i32 }
         let j: u64 = 0u64
         while j + 4u64 <= n {
-            let b0_off = j * k
-            let b1_off = (j + 1u64) * k
-            let b2_off = (j + 2u64) * k
-            let b3_off = (j + 3u64) * k
-            let acc0 = std.simd.i32x8.splat(0i32)
-            let acc1 = std.simd.i32x8.splat(0i32)
-            let acc2 = std.simd.i32x8.splat(0i32)
-            let acc3 = std.simd.i32x8.splat(0i32)
-            let p: u64 = 0u64
-            while p + 32u64 <= k {
-                let va = std.simd.u8x32.load(a_u8, a0_off + p)
-                acc0 = std.simd.u8x32.usdot(acc0, va, std.simd.i8x32.load(b_t, b0_off + p))
-                acc1 = std.simd.u8x32.usdot(acc1, va, std.simd.i8x32.load(b_t, b1_off + p))
-                acc2 = std.simd.u8x32.usdot(acc2, va, std.simd.i8x32.load(b_t, b2_off + p))
-                acc3 = std.simd.u8x32.usdot(acc3, va, std.simd.i8x32.load(b_t, b3_off + p))
-                p += 32u64
-            }
-            let s0 = std.simd.i32x8.reduce_add(acc0)
-            let s1 = std.simd.i32x8.reduce_add(acc1)
-            let s2 = std.simd.i32x8.reduce_add(acc2)
-            let s3 = std.simd.i32x8.reduce_add(acc3)
-            while p < k {
-                let x0 = a_u8[a0_off + p].to_i32()
-                s0 = s0.wrapping_add(x0.wrapping_mul(b_t[b0_off + p].to_i8().to_i32()))
-                s1 = s1.wrapping_add(x0.wrapping_mul(b_t[b1_off + p].to_i8().to_i32()))
-                s2 = s2.wrapping_add(x0.wrapping_mul(b_t[b2_off + p].to_i8().to_i32()))
-                s3 = s3.wrapping_add(x0.wrapping_mul(b_t[b3_off + p].to_i8().to_i32()))
-                p += 1u64
-            }
-            s0 -= za0 * col_sums[j]
-            s1 -= za0 * col_sums[j + 1u64]
-            s2 -= za0 * col_sums[j + 2u64]
-            s3 -= za0 * col_sums[j + 3u64]
+            let r = usdot_1x4(
+                a_u8, a0_off,
+                b_t, j * k, (j + 1u64) * k, (j + 2u64) * k, (j + 3u64) * k,
+                k,
+            )
+            let s0 = r.s0 - za0 * col_sums[j]
+            let s1 = r.s1 - za0 * col_sums[j + 1u64]
+            let s2 = r.s2 - za0 * col_sums[j + 2u64]
+            let s3 = r.s3 - za0 * col_sums[j + 3u64]
             if has_bzp {
-                let zb0 = if bzp_per_col { bzp_cols[j] } else { bzp_scalar }
-                let zb1 = if bzp_per_col { bzp_cols[j + 1u64] } else { bzp_scalar }
-                let zb2 = if bzp_per_col { bzp_cols[j + 2u64] } else { bzp_scalar }
-                let zb3 = if bzp_per_col { bzp_cols[j + 3u64] } else { bzp_scalar }
+                let zb0 = if zp.bzp_per_col { bzp_cols[j] } else { zp.bzp_scalar }
+                let zb1 = if zp.bzp_per_col { bzp_cols[j + 1u64] } else { zp.bzp_scalar }
+                let zb2 = if zp.bzp_per_col { bzp_cols[j + 2u64] } else { zp.bzp_scalar }
+                let zb3 = if zp.bzp_per_col { bzp_cols[j + 3u64] } else { zp.bzp_scalar }
                 s0 += (k_i32 * za0 - rs0) * zb0
                 s1 += (k_i32 * za0 - rs0) * zb1
                 s2 += (k_i32 * za0 - rs0) * zb2
@@ -741,7 +781,7 @@ priv fn usdot_packed_rows(
         while j < n {
             let s0 = usdot_1x1(a_u8, a0_off, b_t, j * k, k) - za0 * col_sums[j]
             if has_bzp {
-                let zb = if bzp_per_col { bzp_cols[j] } else { bzp_scalar }
+                let zb = if zp.bzp_per_col { bzp_cols[j] } else { zp.bzp_scalar }
                 s0 += (k_i32 * za0 - rs0) * zb
             }
             c_out[c0_off + j] = s0
@@ -754,24 +794,13 @@ priv fn usdot_packed_rows(
 /// Computes `[cols, m]` output slice (`c_nm[lj * m + i]`) for columns `col_start..col_start+cols`.
 /// Zero output transpose for both `m == 1` GEMV and 1D pointwise ConvInteger `[C_out, L]`!
 priv fn usdot_packed_cols_nm(
-    col_start: u64,
-    cols: u64,
-    m: u64,
-    k: u64,
-    a_u8: [u8],
-    b_t: [u8],
-    azp_per_row: bool,
-    azp_scalar: i32,
-    azp_rows: [i32],
-    col_sums: [i32],
-    bzp_per_col: bool,
-    bzp_scalar: i32,
-    bzp_cols: [i32],
-    row_sums: [i32],
+    col_start: u64, cols: u64, m: u64, k: u64,
+    a_u8: [u8], b_t: [u8], zp: UsdotZpCfg,
+    azp_rows: [i32], col_sums: [i32], bzp_cols: [i32], row_sums: [i32],
     mut c_nm: [i32],
 ) {
     let k_i32 = k.to_i32()
-    let has_bzp = bzp_per_col || bzp_scalar != 0i32
+    let has_bzp = zp.bzp_per_col || zp.bzp_scalar != 0i32
     let lj: u64 = 0u64
     while lj + 4u64 <= cols {
         let g0 = col_start + lj
@@ -786,10 +815,10 @@ priv fn usdot_packed_cols_nm(
         let cs1 = col_sums[g1]
         let cs2 = col_sums[g2]
         let cs3 = col_sums[g3]
-        let zb0 = if !has_bzp { 0i32 } else if bzp_per_col { bzp_cols[g0] } else { bzp_scalar }
-        let zb1 = if !has_bzp { 0i32 } else if bzp_per_col { bzp_cols[g1] } else { bzp_scalar }
-        let zb2 = if !has_bzp { 0i32 } else if bzp_per_col { bzp_cols[g2] } else { bzp_scalar }
-        let zb3 = if !has_bzp { 0i32 } else if bzp_per_col { bzp_cols[g3] } else { bzp_scalar }
+        let zb0 = if !has_bzp { 0i32 } else if zp.bzp_per_col { bzp_cols[g0] } else { zp.bzp_scalar }
+        let zb1 = if !has_bzp { 0i32 } else if zp.bzp_per_col { bzp_cols[g1] } else { zp.bzp_scalar }
+        let zb2 = if !has_bzp { 0i32 } else if zp.bzp_per_col { bzp_cols[g2] } else { zp.bzp_scalar }
+        let zb3 = if !has_bzp { 0i32 } else if zp.bzp_per_col { bzp_cols[g3] } else { zp.bzp_scalar }
         let o0 = lj * m
         let o1 = (lj + 1u64) * m
         let o2 = (lj + 2u64) * m
@@ -797,102 +826,21 @@ priv fn usdot_packed_cols_nm(
 
         let i: u64 = 0u64
         while i + 2u64 <= m {
-            let a0_off = i * k
-            let a1_off = (i + 1u64) * k
-            let acc00 = std.simd.i32x8.splat(0i32)
-            let acc01 = std.simd.i32x8.splat(0i32)
-            let acc02 = std.simd.i32x8.splat(0i32)
-            let acc03 = std.simd.i32x8.splat(0i32)
-            let acc10 = std.simd.i32x8.splat(0i32)
-            let acc11 = std.simd.i32x8.splat(0i32)
-            let acc12 = std.simd.i32x8.splat(0i32)
-            let acc13 = std.simd.i32x8.splat(0i32)
-            let p: u64 = 0u64
-            while p + 64u64 <= k {
-                let va0a = std.simd.u8x32.load(a_u8, a0_off + p)
-                let va1a = std.simd.u8x32.load(a_u8, a1_off + p)
-                let vb0a = std.simd.i8x32.load(b_t, b0_off + p)
-                acc00 = std.simd.u8x32.usdot(acc00, va0a, vb0a)
-                acc10 = std.simd.u8x32.usdot(acc10, va1a, vb0a)
-                let vb1a = std.simd.i8x32.load(b_t, b1_off + p)
-                acc01 = std.simd.u8x32.usdot(acc01, va0a, vb1a)
-                acc11 = std.simd.u8x32.usdot(acc11, va1a, vb1a)
-                let vb2a = std.simd.i8x32.load(b_t, b2_off + p)
-                acc02 = std.simd.u8x32.usdot(acc02, va0a, vb2a)
-                acc12 = std.simd.u8x32.usdot(acc12, va1a, vb2a)
-                let vb3a = std.simd.i8x32.load(b_t, b3_off + p)
-                acc03 = std.simd.u8x32.usdot(acc03, va0a, vb3a)
-                acc13 = std.simd.u8x32.usdot(acc13, va1a, vb3a)
-
-                let p2 = p + 32u64
-                let va0b = std.simd.u8x32.load(a_u8, a0_off + p2)
-                let va1b = std.simd.u8x32.load(a_u8, a1_off + p2)
-                let vb0b = std.simd.i8x32.load(b_t, b0_off + p2)
-                acc00 = std.simd.u8x32.usdot(acc00, va0b, vb0b)
-                acc10 = std.simd.u8x32.usdot(acc10, va1b, vb0b)
-                let vb1b = std.simd.i8x32.load(b_t, b1_off + p2)
-                acc01 = std.simd.u8x32.usdot(acc01, va0b, vb1b)
-                acc11 = std.simd.u8x32.usdot(acc11, va1b, vb1b)
-                let vb2b = std.simd.i8x32.load(b_t, b2_off + p2)
-                acc02 = std.simd.u8x32.usdot(acc02, va0b, vb2b)
-                acc12 = std.simd.u8x32.usdot(acc12, va1b, vb2b)
-                let vb3b = std.simd.i8x32.load(b_t, b3_off + p2)
-                acc03 = std.simd.u8x32.usdot(acc03, va0b, vb3b)
-                acc13 = std.simd.u8x32.usdot(acc13, va1b, vb3b)
-                p += 64u64
-            }
-            while p + 32u64 <= k {
-                let va0 = std.simd.u8x32.load(a_u8, a0_off + p)
-                let va1 = std.simd.u8x32.load(a_u8, a1_off + p)
-                let vb0 = std.simd.i8x32.load(b_t, b0_off + p)
-                acc00 = std.simd.u8x32.usdot(acc00, va0, vb0)
-                acc10 = std.simd.u8x32.usdot(acc10, va1, vb0)
-                let vb1 = std.simd.i8x32.load(b_t, b1_off + p)
-                acc01 = std.simd.u8x32.usdot(acc01, va0, vb1)
-                acc11 = std.simd.u8x32.usdot(acc11, va1, vb1)
-                let vb2 = std.simd.i8x32.load(b_t, b2_off + p)
-                acc02 = std.simd.u8x32.usdot(acc02, va0, vb2)
-                acc12 = std.simd.u8x32.usdot(acc12, va1, vb2)
-                let vb3 = std.simd.i8x32.load(b_t, b3_off + p)
-                acc03 = std.simd.u8x32.usdot(acc03, va0, vb3)
-                acc13 = std.simd.u8x32.usdot(acc13, va1, vb3)
-                p += 32u64
-            }
-            let s00 = std.simd.i32x8.reduce_add(acc00)
-            let s01 = std.simd.i32x8.reduce_add(acc01)
-            let s02 = std.simd.i32x8.reduce_add(acc02)
-            let s03 = std.simd.i32x8.reduce_add(acc03)
-            let s10 = std.simd.i32x8.reduce_add(acc10)
-            let s11 = std.simd.i32x8.reduce_add(acc11)
-            let s12 = std.simd.i32x8.reduce_add(acc12)
-            let s13 = std.simd.i32x8.reduce_add(acc13)
-            while p < k {
-                let x0 = a_u8[a0_off + p].to_i32()
-                let x1 = a_u8[a1_off + p].to_i32()
-                let w0 = b_t[b0_off + p].to_i8().to_i32()
-                let w1 = b_t[b1_off + p].to_i8().to_i32()
-                let w2 = b_t[b2_off + p].to_i8().to_i32()
-                let w3 = b_t[b3_off + p].to_i8().to_i32()
-                s00 = s00.wrapping_add(x0.wrapping_mul(w0))
-                s01 = s01.wrapping_add(x0.wrapping_mul(w1))
-                s02 = s02.wrapping_add(x0.wrapping_mul(w2))
-                s03 = s03.wrapping_add(x0.wrapping_mul(w3))
-                s10 = s10.wrapping_add(x1.wrapping_mul(w0))
-                s11 = s11.wrapping_add(x1.wrapping_mul(w1))
-                s12 = s12.wrapping_add(x1.wrapping_mul(w2))
-                s13 = s13.wrapping_add(x1.wrapping_mul(w3))
-                p += 1u64
-            }
-            let za0 = if azp_per_row { azp_rows[i] } else { azp_scalar }
-            let za1 = if azp_per_row { azp_rows[i + 1u64] } else { azp_scalar }
-            s00 -= za0 * cs0
-            s01 -= za0 * cs1
-            s02 -= za0 * cs2
-            s03 -= za0 * cs3
-            s10 -= za1 * cs0
-            s11 -= za1 * cs1
-            s12 -= za1 * cs2
-            s13 -= za1 * cs3
+            let r = usdot_2x4(
+                a_u8, i * k, (i + 1u64) * k,
+                b_t, b0_off, b1_off, b2_off, b3_off,
+                k,
+            )
+            let za0 = if zp.azp_per_row { azp_rows[i] } else { zp.azp_scalar }
+            let za1 = if zp.azp_per_row { azp_rows[i + 1u64] } else { zp.azp_scalar }
+            let s00 = r.s00 - za0 * cs0
+            let s01 = r.s01 - za0 * cs1
+            let s02 = r.s02 - za0 * cs2
+            let s03 = r.s03 - za0 * cs3
+            let s10 = r.s10 - za1 * cs0
+            let s11 = r.s11 - za1 * cs1
+            let s12 = r.s12 - za1 * cs2
+            let s13 = r.s13 - za1 * cs3
             if has_bzp {
                 let c0 = k_i32 * za0 - row_sums[i]
                 let c1 = k_i32 * za1 - row_sums[i + 1u64]
@@ -916,37 +864,12 @@ priv fn usdot_packed_cols_nm(
             i += 2u64
         }
         while i < m {
-            let a0_off = i * k
-            let acc0 = std.simd.i32x8.splat(0i32)
-            let acc1 = std.simd.i32x8.splat(0i32)
-            let acc2 = std.simd.i32x8.splat(0i32)
-            let acc3 = std.simd.i32x8.splat(0i32)
-            let p: u64 = 0u64
-            while p + 32u64 <= k {
-                let va = std.simd.u8x32.load(a_u8, a0_off + p)
-                acc0 = std.simd.u8x32.usdot(acc0, va, std.simd.i8x32.load(b_t, b0_off + p))
-                acc1 = std.simd.u8x32.usdot(acc1, va, std.simd.i8x32.load(b_t, b1_off + p))
-                acc2 = std.simd.u8x32.usdot(acc2, va, std.simd.i8x32.load(b_t, b2_off + p))
-                acc3 = std.simd.u8x32.usdot(acc3, va, std.simd.i8x32.load(b_t, b3_off + p))
-                p += 32u64
-            }
-            let s0 = std.simd.i32x8.reduce_add(acc0)
-            let s1 = std.simd.i32x8.reduce_add(acc1)
-            let s2 = std.simd.i32x8.reduce_add(acc2)
-            let s3 = std.simd.i32x8.reduce_add(acc3)
-            while p < k {
-                let x0 = a_u8[a0_off + p].to_i32()
-                s0 = s0.wrapping_add(x0.wrapping_mul(b_t[b0_off + p].to_i8().to_i32()))
-                s1 = s1.wrapping_add(x0.wrapping_mul(b_t[b1_off + p].to_i8().to_i32()))
-                s2 = s2.wrapping_add(x0.wrapping_mul(b_t[b2_off + p].to_i8().to_i32()))
-                s3 = s3.wrapping_add(x0.wrapping_mul(b_t[b3_off + p].to_i8().to_i32()))
-                p += 1u64
-            }
-            let za0 = if azp_per_row { azp_rows[i] } else { azp_scalar }
-            s0 -= za0 * cs0
-            s1 -= za0 * cs1
-            s2 -= za0 * cs2
-            s3 -= za0 * cs3
+            let r = usdot_1x4(a_u8, i * k, b_t, b0_off, b1_off, b2_off, b3_off, k)
+            let za0 = if zp.azp_per_row { azp_rows[i] } else { zp.azp_scalar }
+            let s0 = r.s0 - za0 * cs0
+            let s1 = r.s1 - za0 * cs1
+            let s2 = r.s2 - za0 * cs2
+            let s3 = r.s3 - za0 * cs3
             if has_bzp {
                 let c0 = k_i32 * za0 - row_sums[i]
                 s0 += c0 * zb0
@@ -966,10 +889,10 @@ priv fn usdot_packed_cols_nm(
         let g = col_start + lj
         let b_off = g * k
         let cs = col_sums[g]
-        let zb = if !has_bzp { 0i32 } else if bzp_per_col { bzp_cols[g] } else { bzp_scalar }
+        let zb = if !has_bzp { 0i32 } else if zp.bzp_per_col { bzp_cols[g] } else { zp.bzp_scalar }
         let o0 = lj * m
         for i in 0u64..m {
-            let za0 = if azp_per_row { azp_rows[i] } else { azp_scalar }
+            let za0 = if zp.azp_per_row { azp_rows[i] } else { zp.azp_scalar }
             let s = usdot_1x1(a_u8, i * k, b_t, b_off, k) - za0 * cs
             if has_bzp {
                 s += (k_i32 * za0 - row_sums[i]) * zb
@@ -980,24 +903,53 @@ priv fn usdot_packed_cols_nm(
     }
 }
 
+priv fn depthwise_conv1d_border(
+    x_u8: [u8],
+    x_ch: u64,
+    l_in: u64,
+    w_u8: [u8],
+    w_ch: u64,
+    k: u64,
+    pad_l: u64,
+    xzp: i32,
+    lo_start: u64,
+    lo_end: u64,
+    mut y_chunk: [i32],
+    y_ch: u64,
+) {
+    for lo in lo_start..lo_end {
+        let acc: i32 = 0i32
+        for ki in 0u64..k {
+            let pos = lo + ki
+            if pos >= pad_l && pos < pad_l + l_in {
+                let xv = x_u8[x_ch + (pos - pad_l)].to_i32() - xzp
+                let wv = w_u8[w_ch + ki].to_i8().to_i32()
+                acc += xv * wv
+            }
+        }
+        y_chunk[y_ch + lo] = acc
+    }
+}
+
 priv fn depthwise_conv1d_i8_chunk(
     c_start: u64,
     c_count: u64,
-    l_in: u64,
-    l_out: u64,
-    k: u64,
-    stride: u64,
-    pad_l: u64,
-    dil: u64,
+    cfg: DepthwiseConv1dCfg,
     x_u8: [u8],
-    x_b: u64,
-    x_signed: bool,
-    xzp: i32,
     w_u8: [u8],
-    w_signed: bool,
-    wzp: i32,
     mut y_chunk: [i32],
 ) {
+    let l_in = cfg.l_in
+    let l_out = cfg.l_out
+    let k = cfg.k
+    let stride = cfg.stride
+    let pad_l = cfg.pad_l
+    let dil = cfg.dil
+    let x_b = cfg.x_b
+    let x_signed = cfg.x_signed
+    let xzp = cfg.xzp
+    let w_signed = cfg.w_signed
+    let wzp = cfg.wzp
     let eff_k = (k - 1u64) * dil + 1u64
     for lc in 0u64..c_count {
         let c = c_start + lc
@@ -1014,18 +966,7 @@ priv fn depthwise_conv1d_i8_chunk(
                 lo_in_start
             }
             // Left border
-            for lo in 0u64..lo_in_start {
-                let acc: i32 = 0i32
-                for ki in 0u64..k {
-                    let pos = lo + ki
-                    if pos >= pad_l && pos < pad_l + l_in {
-                        let xv = x_u8[x_ch + (pos - pad_l)].to_i32() - xzp
-                        let wv = w_u8[w_ch + ki].to_i8().to_i32()
-                        acc += xv * wv
-                    }
-                }
-                y_chunk[y_ch + lo] = acc
-            }
+            depthwise_conv1d_border(x_u8, x_ch, l_in, w_u8, w_ch, k, pad_l, xzp, 0u64, lo_in_start, mut y_chunk, y_ch)
             // Interior: zero bounds checks
             for lo in lo_in_start..lo_in_end {
                 let base_x = x_ch + (lo - pad_l)
@@ -1038,18 +979,7 @@ priv fn depthwise_conv1d_i8_chunk(
                 y_chunk[y_ch + lo] = acc
             }
             // Right border
-            for lo in lo_in_end..l_out {
-                let acc: i32 = 0i32
-                for ki in 0u64..k {
-                    let pos = lo + ki
-                    if pos >= pad_l && pos < pad_l + l_in {
-                        let xv = x_u8[x_ch + (pos - pad_l)].to_i32() - xzp
-                        let wv = w_u8[w_ch + ki].to_i8().to_i32()
-                        acc += xv * wv
-                    }
-                }
-                y_chunk[y_ch + lo] = acc
-            }
+            depthwise_conv1d_border(x_u8, x_ch, l_in, w_u8, w_ch, k, pad_l, xzp, lo_in_end, l_out, mut y_chunk, y_ch)
         } else {
             for lo in 0u64..l_out {
                 let acc: i32 = 0i32
@@ -1072,54 +1002,14 @@ priv service IntGemm {
     fn byte_rhs(m: u64, n: u64, k: u64, a: [i32], b: [u8], b_signed: bool, mut c: [i32])
     fn i8_lhs(m: u64, n: u64, k: u64, w: [u8], w_signed: bool, wzp: i32, col: [i32], mut c: [i32])
     fn usdot_packed(
-        m: u64,
-        n: u64,
-        k: u64,
-        a_u8: [u8],
-        b_t: [u8],
-        azp_per_row: bool,
-        azp_scalar: i32,
-        azp_rows: [i32],
-        col_sums: [i32],
-        bzp_per_col: bool,
-        bzp_scalar: i32,
-        bzp_cols: [i32],
-        row_sums: [i32],
-        mut c_out: [i32],
+        m: u64, n: u64, k: u64, a_u8: [u8], b_t: [u8], zp: UsdotZpCfg,
+        azp_rows: [i32], col_sums: [i32], bzp_cols: [i32], row_sums: [i32], mut c_out: [i32],
     )
     fn usdot_packed_nm(
-        m: u64,
-        n: u64,
-        k: u64,
-        a_u8: [u8],
-        b_t: [u8],
-        azp_per_row: bool,
-        azp_scalar: i32,
-        azp_rows: [i32],
-        col_sums: [i32],
-        bzp_per_col: bool,
-        bzp_scalar: i32,
-        bzp_cols: [i32],
-        row_sums: [i32],
-        mut c_nm: [i32],
+        m: u64, n: u64, k: u64, a_u8: [u8], b_t: [u8], zp: UsdotZpCfg,
+        azp_rows: [i32], col_sums: [i32], bzp_cols: [i32], row_sums: [i32], mut c_nm: [i32],
     )
-    fn depthwise_conv1d(
-        c_in: u64,
-        l_in: u64,
-        l_out: u64,
-        k: u64,
-        stride: u64,
-        pad_l: u64,
-        dil: u64,
-        x_u8: [u8],
-        x_b: u64,
-        x_signed: bool,
-        xzp: i32,
-        w_u8: [u8],
-        w_signed: bool,
-        wzp: i32,
-        mut y_out: [i32],
-    )
+    fn depthwise_conv1d(c_in: u64, cfg: DepthwiseConv1dCfg, x_u8: [u8], w_u8: [u8], mut y_out: [i32])
     fn dql_quantize(xs: [f32], inv_scale: f32, zp_clamped: f32, mut out: [u8])
     fn sigmoid_f32(xs: [f32], mut out: [f32])
 }
@@ -1132,27 +1022,19 @@ priv layer SeqIntGemm: IntGemm {
         i32_gemm_i8_lhs_slice(0u64, m, n, k, w, w_signed, wzp, col, mut c)
     }
     fn usdot_packed(
-        m: u64, n: u64, k: u64, a_u8: [u8], b_t: [u8],
-        azp_per_row: bool, azp_scalar: i32, azp_rows: [i32], col_sums: [i32],
-        bzp_per_col: bool, bzp_scalar: i32, bzp_cols: [i32], row_sums: [i32],
-        mut c_out: [i32],
+        m: u64, n: u64, k: u64, a_u8: [u8], b_t: [u8], zp: UsdotZpCfg,
+        azp_rows: [i32], col_sums: [i32], bzp_cols: [i32], row_sums: [i32], mut c_out: [i32],
     ) {
-        usdot_packed_rows(0u64, m, n, k, a_u8, b_t, azp_per_row, azp_scalar, azp_rows, col_sums, bzp_per_col, bzp_scalar, bzp_cols, row_sums, mut c_out)
+        usdot_packed_rows(0u64, m, n, k, a_u8, b_t, zp, azp_rows, col_sums, bzp_cols, row_sums, mut c_out)
     }
     fn usdot_packed_nm(
-        m: u64, n: u64, k: u64, a_u8: [u8], b_t: [u8],
-        azp_per_row: bool, azp_scalar: i32, azp_rows: [i32], col_sums: [i32],
-        bzp_per_col: bool, bzp_scalar: i32, bzp_cols: [i32], row_sums: [i32],
-        mut c_nm: [i32],
+        m: u64, n: u64, k: u64, a_u8: [u8], b_t: [u8], zp: UsdotZpCfg,
+        azp_rows: [i32], col_sums: [i32], bzp_cols: [i32], row_sums: [i32], mut c_nm: [i32],
     ) {
-        usdot_packed_cols_nm(0u64, n, m, k, a_u8, b_t, azp_per_row, azp_scalar, azp_rows, col_sums, bzp_per_col, bzp_scalar, bzp_cols, row_sums, mut c_nm)
+        usdot_packed_cols_nm(0u64, n, m, k, a_u8, b_t, zp, azp_rows, col_sums, bzp_cols, row_sums, mut c_nm)
     }
-    fn depthwise_conv1d(
-        c_in: u64, l_in: u64, l_out: u64, k: u64, stride: u64, pad_l: u64, dil: u64,
-        x_u8: [u8], x_b: u64, x_signed: bool, xzp: i32,
-        w_u8: [u8], w_signed: bool, wzp: i32, mut y_out: [i32],
-    ) {
-        depthwise_conv1d_i8_chunk(0u64, c_in, l_in, l_out, k, stride, pad_l, dil, x_u8, x_b, x_signed, xzp, w_u8, w_signed, wzp, mut y_out)
+    fn depthwise_conv1d(c_in: u64, cfg: DepthwiseConv1dCfg, x_u8: [u8], w_u8: [u8], mut y_out: [i32]) {
+        depthwise_conv1d_i8_chunk(0u64, c_in, cfg, x_u8, w_u8, mut y_out)
     }
     fn dql_quantize(xs: [f32], inv_scale: f32, zp_clamped: f32, mut out: [u8]) {
         dql_quantize_chunk(xs, inv_scale, zp_clamped, mut out)
@@ -1201,10 +1083,8 @@ priv layer ParIntGemm: IntGemm needs { std.tasks.Tasks } {
         i32_gemm_i8_lhs_slice(0u64, m, n, k, w, w_signed, wzp, col, mut c)
     }
     fn usdot_packed(
-        m: u64, n: u64, k: u64, a_u8: [u8], b_t: [u8],
-        azp_per_row: bool, azp_scalar: i32, azp_rows: [i32], col_sums: [i32],
-        bzp_per_col: bool, bzp_scalar: i32, bzp_cols: [i32], row_sums: [i32],
-        mut c_out: [i32],
+        m: u64, n: u64, k: u64, a_u8: [u8], b_t: [u8], zp: UsdotZpCfg,
+        azp_rows: [i32], col_sums: [i32], bzp_cols: [i32], row_sums: [i32], mut c_out: [i32],
     ) {
         let w = std.tasks.Tasks.width()
         if w > 1u64 && m == 1u64 && n >= 64u64 && n * k >= 131_072u64 {
@@ -1214,7 +1094,7 @@ priv layer ParIntGemm: IntGemm needs { std.tasks.Tasks } {
             std.tasks.par_for_chunks_mut(mut c_out[0u64..n], chunk_cols) { ci, mut c_chunk =>
                 let col_start = ci * chunk_cols
                 let cols_here = c_chunk.len()
-                usdot_packed_cols_nm(col_start, cols_here, 1u64, k, a_u8, b_t, azp_per_row, azp_scalar, azp_rows, col_sums, bzp_per_col, bzp_scalar, bzp_cols, row_sums, mut c_chunk)
+                usdot_packed_cols_nm(col_start, cols_here, 1u64, k, a_u8, b_t, zp, azp_rows, col_sums, bzp_cols, row_sums, mut c_chunk)
             }
             return
         }
@@ -1225,21 +1105,20 @@ priv layer ParIntGemm: IntGemm needs { std.tasks.Tasks } {
             std.tasks.par_for_chunks_mut(mut c_out[0u64..(m * n)], chunk_elems) { ci, mut c_chunk =>
                 let r_start = ci * chunk_rows
                 let r_here = c_chunk.len() / n
-                usdot_packed_rows(r_start, r_here, n, k, a_u8, b_t, azp_per_row, azp_scalar, azp_rows, col_sums, bzp_per_col, bzp_scalar, bzp_cols, row_sums, mut c_chunk)
+                usdot_packed_rows(r_start, r_here, n, k, a_u8, b_t, zp, azp_rows, col_sums, bzp_cols, row_sums, mut c_chunk)
             }
             return
         }
         if w > 1u64 && m > 1u64 && n >= 64u64 && m * n * k >= 262_144u64 {
             // Small M (< worker count): parallelize across N into [N, M] then transpose to [M, N].
-            let c_nm: Vec<i32> = Vec.with_capacity(n * m)
-            for _ in 0u64..(n * m) { c_nm.push(0i32) }
+            let c_nm: Vec<i32> = Vec.filled(n * m, 0i32)
             let raw_cc = (n + w - 1u64) / w
             let chunk_cols = ((raw_cc + 3u64) / 4u64) * 4u64
             let chunk_elems = chunk_cols * m
             std.tasks.par_for_chunks_mut(mut c_nm.slice_mut(0u64, n * m), chunk_elems) { ci, mut c_chunk =>
                 let col_start = ci * chunk_cols
                 let cols_here = c_chunk.len() / m
-                usdot_packed_cols_nm(col_start, cols_here, m, k, a_u8, b_t, azp_per_row, azp_scalar, azp_rows, col_sums, bzp_per_col, bzp_scalar, bzp_cols, row_sums, mut c_chunk)
+                usdot_packed_cols_nm(col_start, cols_here, m, k, a_u8, b_t, zp, azp_rows, col_sums, bzp_cols, row_sums, mut c_chunk)
             }
             for i in 0u64..m {
                 let row_off = i * n
@@ -1249,13 +1128,11 @@ priv layer ParIntGemm: IntGemm needs { std.tasks.Tasks } {
             }
             return
         }
-        usdot_packed_rows(0u64, m, n, k, a_u8, b_t, azp_per_row, azp_scalar, azp_rows, col_sums, bzp_per_col, bzp_scalar, bzp_cols, row_sums, mut c_out)
+        usdot_packed_rows(0u64, m, n, k, a_u8, b_t, zp, azp_rows, col_sums, bzp_cols, row_sums, mut c_out)
     }
     fn usdot_packed_nm(
-        m: u64, n: u64, k: u64, a_u8: [u8], b_t: [u8],
-        azp_per_row: bool, azp_scalar: i32, azp_rows: [i32], col_sums: [i32],
-        bzp_per_col: bool, bzp_scalar: i32, bzp_cols: [i32], row_sums: [i32],
-        mut c_nm: [i32],
+        m: u64, n: u64, k: u64, a_u8: [u8], b_t: [u8], zp: UsdotZpCfg,
+        azp_rows: [i32], col_sums: [i32], bzp_cols: [i32], row_sums: [i32], mut c_nm: [i32],
     ) {
         let w = std.tasks.Tasks.width()
         if w > 1u64 && n >= 64u64 && m * n * k >= 262_144u64 {
@@ -1265,29 +1142,26 @@ priv layer ParIntGemm: IntGemm needs { std.tasks.Tasks } {
             std.tasks.par_for_chunks_mut(mut c_nm[0u64..(n * m)], chunk_elems) { ci, mut c_chunk =>
                 let col_start = ci * chunk_cols
                 let cols_here = c_chunk.len() / m
-                usdot_packed_cols_nm(col_start, cols_here, m, k, a_u8, b_t, azp_per_row, azp_scalar, azp_rows, col_sums, bzp_per_col, bzp_scalar, bzp_cols, row_sums, mut c_chunk)
+                usdot_packed_cols_nm(col_start, cols_here, m, k, a_u8, b_t, zp, azp_rows, col_sums, bzp_cols, row_sums, mut c_chunk)
             }
             return
         }
-        usdot_packed_cols_nm(0u64, n, m, k, a_u8, b_t, azp_per_row, azp_scalar, azp_rows, col_sums, bzp_per_col, bzp_scalar, bzp_cols, row_sums, mut c_nm)
+        usdot_packed_cols_nm(0u64, n, m, k, a_u8, b_t, zp, azp_rows, col_sums, bzp_cols, row_sums, mut c_nm)
     }
-    fn depthwise_conv1d(
-        c_in: u64, l_in: u64, l_out: u64, k: u64, stride: u64, pad_l: u64, dil: u64,
-        x_u8: [u8], x_b: u64, x_signed: bool, xzp: i32,
-        w_u8: [u8], w_signed: bool, wzp: i32, mut y_out: [i32],
-    ) {
+    fn depthwise_conv1d(c_in: u64, cfg: DepthwiseConv1dCfg, x_u8: [u8], w_u8: [u8], mut y_out: [i32]) {
         let w = std.tasks.Tasks.width()
-        if w > 1u64 && c_in >= 64u64 && c_in * l_out * k >= 65_536u64 {
+        let l_out = cfg.l_out
+        if w > 1u64 && c_in >= 64u64 && c_in * l_out * cfg.k >= 65_536u64 {
             let chunk_c = (c_in + w - 1u64) / w
             let chunk_elems = chunk_c * l_out
             std.tasks.par_for_chunks_mut(mut y_out[0u64..(c_in * l_out)], chunk_elems) { ci, mut y_chunk =>
                 let c_start = ci * chunk_c
                 let c_here = y_chunk.len() / l_out
-                depthwise_conv1d_i8_chunk(c_start, c_here, l_in, l_out, k, stride, pad_l, dil, x_u8, x_b, x_signed, xzp, w_u8, w_signed, wzp, mut y_chunk)
+                depthwise_conv1d_i8_chunk(c_start, c_here, cfg, x_u8, w_u8, mut y_chunk)
             }
             return
         }
-        depthwise_conv1d_i8_chunk(0u64, c_in, l_in, l_out, k, stride, pad_l, dil, x_u8, x_b, x_signed, xzp, w_u8, w_signed, wzp, mut y_out)
+        depthwise_conv1d_i8_chunk(0u64, c_in, cfg, x_u8, w_u8, mut y_out)
     }
     fn dql_quantize(xs: [f32], inv_scale: f32, zp_clamped: f32, mut out: [u8]) {
         let n = out.len()
@@ -1348,6 +1222,83 @@ priv fn i32_gemm_i8_lhs(
     IntGemm.i8_lhs(m, n, k, w, w_signed, wzp, col, mut c)
 }
 
+priv fn parse_zp_mode(zp_opt: Option<view Tensor>) -> (i32, bool) {
+    match zp_opt {
+        .Some(t) => if t.numel() == 1u64 { (read_byte_as_i32(t, 0u64), false) } else { (0i32, t.numel() > 1u64) },
+        .None => (0i32, false),
+    }
+}
+
+priv fn compute_u8_row_sums(buf: [u8], rows: u64, k: u64) -> Vec<i32> {
+    let rs: Vec<i32> = Vec.with_capacity(rows)
+    for i in 0u64..rows {
+        let base = i * k
+        let s: i32 = 0i32
+        for p in 0u64..k { s += buf[base + p].to_i32() }
+        rs.push(s)
+    }
+    rs
+}
+
+priv fn sub_zp_bytes_to_i32(src: [u8], signed: bool, zp: i32, mut dst: [i32]) {
+    let sz = dst.len()
+    if signed {
+        for idx in 0u64..sz { dst[idx] = src[idx].to_i8().to_i32() - zp }
+    } else {
+        for idx in 0u64..sz { dst[idx] = src[idx].to_i32() - zp }
+    }
+}
+
+priv fn exec_conv_integer_pointwise_usdot(
+    batch: u64,
+    c_in: u64,
+    c_out: u64,
+    spatial: u64,
+    x_u8: [u8],
+    xzp: i32,
+    w_u8: [u8],
+    wzp: i32,
+    w_row_sums: [i32],
+    mut out_i32: [i32],
+) needs { IntGemm } {
+    let w_sums: Vec<i32> = if w_row_sums.len() == c_out {
+        []
+    } else {
+        let ws: Vec<i32> = Vec.with_capacity(c_out)
+        for co in 0u64..c_out {
+            let base = co * c_in
+            let s: i32 = 0i32
+            for ci in 0u64..c_in { s += w_u8[base + ci].to_i8().to_i32() }
+            ws.push(s)
+        }
+        move ws
+    }
+    let sums_view = if w_row_sums.len() == c_out { w_row_sums } else { w_sums.view_of() }
+    let x_t: Vec<u8> = Vec.filled(spatial * c_in, 0u8)
+    let zp = UsdotZpCfg { azp_per_row: false, azp_scalar: xzp, bzp_per_col: false, bzp_scalar: wzp }
+    for n in 0u64..batch {
+        let x_b = n * c_in * spatial
+        for ci in 0u64..c_in {
+            let src_ch = x_b + ci * spatial
+            for p in 0u64..spatial {
+                x_t[p * c_in + ci] = x_u8[src_ch + p]
+            }
+        }
+        let x_rsums: Vec<i32> = if wzp != 0i32 {
+            compute_u8_row_sums(x_t.view_of(), spatial, c_in)
+        } else {
+            []
+        }
+        let y_off = n * c_out * spatial
+        IntGemm.usdot_packed_nm(
+            spatial, c_out, c_in,
+            x_t.view_of(), w_u8, zp,
+            [], sums_view, [], x_rsums.view_of(),
+            mut out_i32[y_off..(y_off + c_out * spatial)],
+        )
+    }
+}
+
 priv fn exec_matmul_integer_packed_core(
     a: Tensor,
     b_t: Tensor,
@@ -1361,33 +1312,17 @@ priv fn exec_matmul_integer_packed_core(
     if ra < 2u64 {
         fail Error.InferenceFailed { message: "MatMulIntegerPacked requires rank >= 2 LHS" }
     }
-    let m = a.shape[ra - 2u64]
     let k = a.shape[ra - 1u64]
     if k != k_expect {
         fail Error.InferenceFailed { message: "MatMulIntegerPacked inner dim mismatch ${k} vs ${k_expect}" }
     }
-    let lead: u64 = 1u64
-    let out_shape: Vec<u64> = Vec.with_capacity(ra)
-    for i in 0u64..(ra - 2u64) {
-        lead *= a.shape[i]
-        out_shape.push(a.shape[i])
-    }
-    out_shape.push(m)
-    out_shape.push(n)
-    let m_total = lead * m
+    let (out_shape, m_total) = fold_matmul_2d_rhs_shape(a.shape.view_of(), n)
     let total_c = m_total * n
     if m_total == 0u64 || n == 0u64 || k == 0u64 {
         return (move out_shape, Vec.filled(total_c, 0i32))
     }
 
-    let azp_scalar: i32 = match azp_opt {
-        .Some(t) => if t.numel() == 1u64 { read_byte_as_i32(t, 0u64) } else { 0i32 },
-        .None => 0i32,
-    }
-    let azp_per_row = match azp_opt {
-        .Some(t) => t.numel() > 1u64,
-        .None => false,
-    }
+    let (azp_scalar, azp_per_row) = parse_zp_mode(azp_opt)
     let azp_rows: Vec<i32> = if azp_per_row {
         let v: Vec<i32> = Vec.with_capacity(m_total)
         match azp_opt {
@@ -1401,14 +1336,7 @@ priv fn exec_matmul_integer_packed_core(
     } else {
         []
     }
-    let bzp_scalar: i32 = match bzp_opt {
-        .Some(t) => if t.numel() == 1u64 { read_byte_as_i32(t, 0u64) } else { 0i32 },
-        .None => 0i32,
-    }
-    let bzp_per_col = match bzp_opt {
-        .Some(t) => t.numel() > 1u64,
-        .None => false,
-    }
+    let (bzp_scalar, bzp_per_col) = parse_zp_mode(bzp_opt)
     let bzp_cols: Vec<i32> = if bzp_per_col {
         let v: Vec<i32> = Vec.with_capacity(n)
         match bzp_opt {
@@ -1421,26 +1349,15 @@ priv fn exec_matmul_integer_packed_core(
     } else {
         []
     }
+    let has_bzp = bzp_per_col || bzp_scalar != 0i32
 
     if a.dtype == DTYPE_UINT8 {
-        let has_bzp = bzp_per_col || bzp_scalar != 0i32
-        let row_sums: Vec<i32> = if has_bzp {
-            let rs_v: Vec<i32> = Vec.with_capacity(m_total)
-            for i in 0u64..m_total {
-                let base = i * k
-                let s: i32 = 0i32
-                for p in 0u64..k { s += a.u8s[base + p].to_i32() }
-                rs_v.push(s)
-            }
-            move rs_v
-        } else {
-            []
-        }
+        let row_sums: Vec<i32> = if has_bzp { compute_u8_row_sums(a.u8s.view_of(), m_total, k) } else { [] }
         let c_i32: Vec<i32> = Vec.filled(total_c, 0i32)
+        let zp = UsdotZpCfg { azp_per_row, azp_scalar, bzp_per_col, bzp_scalar }
         IntGemm.usdot_packed(
-            m_total, n, k, a.u8s.view_of(), b_t.u8s.view_of(),
-            azp_per_row, azp_scalar, azp_rows.view_of(), col_sums,
-            bzp_per_col, bzp_scalar, bzp_cols.view_of(), row_sums.view_of(),
+            m_total, n, k, a.u8s.view_of(), b_t.u8s.view_of(), zp,
+            azp_rows.view_of(), col_sums, bzp_cols.view_of(), row_sums.view_of(),
             mut c_i32.slice_mut(0u64, total_c),
         )
         return (move out_shape, move c_i32)
@@ -1456,24 +1373,12 @@ priv fn exec_matmul_integer_packed_core(
     } else {
         []
     }
-    let has_bzp = bzp_per_col || bzp_scalar != 0i32
-    let row_sums: Vec<i32> = if has_bzp {
-        let rs_v: Vec<i32> = Vec.with_capacity(m_total)
-        for i in 0u64..m_total {
-            let base = i * k
-            let s: i32 = 0i32
-            for p in 0u64..k { s += a_u8[base + p].to_i32() }
-            rs_v.push(s)
-        }
-        move rs_v
-    } else {
-        []
-    }
+    let row_sums: Vec<i32> = if has_bzp { compute_u8_row_sums(a_u8.view_of(), m_total, k) } else { [] }
     let c_i32: Vec<i32> = Vec.filled(total_c, 0i32)
+    let zp = UsdotZpCfg { azp_per_row, azp_scalar: azp_s_shifted, bzp_per_col, bzp_scalar }
     IntGemm.usdot_packed(
-        m_total, n, k, a_u8.view_of(), b_t.u8s.view_of(),
-        azp_per_row, azp_s_shifted, azp_r_shifted.view_of(), col_sums,
-        bzp_per_col, bzp_scalar, bzp_cols.view_of(), row_sums.view_of(),
+        m_total, n, k, a_u8.view_of(), b_t.u8s.view_of(), zp,
+        azp_r_shifted.view_of(), col_sums, bzp_cols.view_of(), row_sums.view_of(),
         mut c_i32.slice_mut(0u64, total_c),
     )
     (move out_shape, move c_i32)
@@ -1537,7 +1442,6 @@ priv fn exec_matmul_integer(
     if ra < 2u64 || rb < 2u64 {
         fail Error.InferenceFailed { message: "MatMulInteger requires rank >= 2 inputs" }
     }
-    let m = a.shape[ra - 2u64]
     let k = a.shape[ra - 1u64]
     let k2 = b.shape[rb - 2u64]
     let n = b.shape[rb - 1u64]
@@ -1545,41 +1449,17 @@ priv fn exec_matmul_integer(
         fail Error.InferenceFailed { message: "MatMulInteger inner dim mismatch ${k} vs ${k2}" }
     }
 
-    let azp_scalar: i32 = match azp_opt {
-        .Some(t) => if t.numel() == 1u64 { read_byte_as_i32(t, 0u64) } else { 0i32 },
-        .None => 0i32,
-    }
-    let azp_per_row = match azp_opt {
-        .Some(t) => t.numel() > 1u64,
-        .None => false,
-    }
-    let bzp_scalar: i32 = match bzp_opt {
-        .Some(t) => if t.numel() == 1u64 { read_byte_as_i32(t, 0u64) } else { 0i32 },
-        .None => 0i32,
-    }
-    let bzp_per_col = match bzp_opt {
-        .Some(t) => t.numel() > 1u64,
-        .None => false,
-    }
+    let (azp_scalar, azp_per_row) = parse_zp_mode(azp_opt)
+    let (bzp_scalar, bzp_per_col) = parse_zp_mode(bzp_opt)
     let a_signed = a.dtype == DTYPE_INT8
     let b_signed = b.dtype == DTYPE_INT8
 
     // Fast path: 2D/3D/4D A @ 2D B -> fold all leading batch dims of A into M_total!
     if rb == 2u64 {
-        let lead: u64 = 1u64
-        let out_shape: Vec<u64> = Vec.with_capacity(ra)
-        for i in 0u64..(ra - 2u64) {
-            lead *= a.shape[i]
-            out_shape.push(a.shape[i])
-        }
-        out_shape.push(m)
-        out_shape.push(n)
-        let m_total = lead * m
+        let (out_shape, m_total) = fold_matmul_2d_rhs_shape(a.shape.view_of(), n)
         let total_c = m_total * n
         if m_total == 0u64 || n == 0u64 || k == 0u64 {
-            let z: Vec<i64> = Vec.with_capacity(total_c)
-            for _ in 0u64..total_c { z.push(0i64) }
-            return Tensor.from_i64(move out_shape, move z)
+            return Tensor.from_i64(move out_shape, Vec.filled(total_c, 0i64))
         }
 
         // Pre-subtract a_zero_point into contiguous i32 buffer
@@ -1701,74 +1581,28 @@ priv fn exec_conv_integer(
             for n in 0u64..batch {
                 let x_b = n * c_in * l_in
                 let y_off = n * c_out * l_out
+                let cfg = DepthwiseConv1dCfg { l_in, l_out, k, stride, pad_l, dil, x_b, x_signed, xzp, w_signed, wzp }
                 IntGemm.depthwise_conv1d(
-                    c_in, l_in, l_out, k, stride, pad_l, dil,
-                    x.u8s.view_of(), x_b, x_signed, xzp,
-                    w.u8s.view_of(), w_signed, wzp,
+                    c_in, cfg, x.u8s.view_of(), w.u8s.view_of(),
                     mut out_i32.slice_mut(y_off, y_off + c_out * l_out),
                 )
             }
         } else if g == 1u64 && k == 1u64 && stride == 1u64 && pad_l == 0u64 && pad_r == 0u64 && w_signed && !x_signed && c_in >= 32u64 {
             // 1D pointwise ConvInteger [N, C_in, L] x [C_out, C_in, 1] -> [N, C_out, L] via SIMD u8x32.usdot!
-            // W is already laid out as [C_out, C_in], and usdot_packed_nm writes directly into [C_out, L]!
-            let w_sums: Vec<i32> = if w_row_sums.len() == c_out {
-                []
-            } else {
-                let ws: Vec<i32> = Vec.with_capacity(c_out)
-                for co in 0u64..c_out {
-                    let base = co * c_in
-                    let s: i32 = 0i32
-                    for ci in 0u64..c_in { s += w.u8s[base + ci].to_i8().to_i32() }
-                    ws.push(s)
-                }
-                move ws
-            }
-            let sums_view = if w_row_sums.len() == c_out { w_row_sums } else { w_sums.view_of() }
-            let x_t: Vec<u8> = Vec.with_capacity(l_in * c_in)
-            for _ in 0u64..(l_in * c_in) { x_t.push(0u8) }
-            for n in 0u64..batch {
-                let x_b = n * c_in * l_in
-                for ci in 0u64..c_in {
-                    let src_ch = x_b + ci * l_in
-                    for lo in 0u64..l_in {
-                        x_t[lo * c_in + ci] = x.u8s[src_ch + lo]
-                    }
-                }
-                let x_rsums: Vec<i32> = if wzp != 0i32 {
-                    let rs: Vec<i32> = Vec.with_capacity(l_in)
-                    for lo in 0u64..l_in {
-                        let base = lo * c_in
-                        let s: i32 = 0i32
-                        for ci in 0u64..c_in { s += x_t[base + ci].to_i32() }
-                        rs.push(s)
-                    }
-                    move rs
-                } else {
-                    []
-                }
-                let y_off = n * c_out * l_out
-                IntGemm.usdot_packed_nm(
-                    l_out, c_out, c_in,
-                    x_t.view_of(), w.u8s.view_of(),
-                    false, xzp, [], sums_view,
-                    false, wzp, [], x_rsums.view_of(),
-                    mut out_i32.slice_mut(y_off, y_off + c_out * l_out),
-                )
-            }
+            exec_conv_integer_pointwise_usdot(
+                batch, c_in, c_out, l_in,
+                x.u8s.view_of(), xzp, w.u8s.view_of(), wzp, w_row_sums,
+                mut out_i32.slice_mut(0u64, out_total),
+            )
         } else if g == 1u64 {
             // 1D standard ConvInteger via im2col + i32_gemm_i8_lhs (k==1, stride==1, pad==0 avoids im2col indexing!)
             let k_dim = c_in * k
-            let col: Vec<i32> = Vec.with_capacity(k_dim * l_out)
-            for _ in 0u64..(k_dim * l_out) { col.push(0i32) }
+            let col: Vec<i32> = Vec.filled(k_dim * l_out, 0i32)
             for n in 0u64..batch {
                 let x_b = n * c_in * l_in
                 if k == 1u64 && stride == 1u64 && pad_l == 0u64 && pad_r == 0u64 {
                     let sz = c_in * l_in
-                    if x_signed {
-                        for idx in 0u64..sz { col[idx] = x.u8s[x_b + idx].to_i8().to_i32() - xzp }
-                    } else {
-                        for idx in 0u64..sz { col[idx] = x.u8s[x_b + idx].to_i32() - xzp }
-                    }
+                    sub_zp_bytes_to_i32(x.u8s.view_of()[x_b..(x_b + sz)], x_signed, xzp, mut col.slice_mut(0u64, sz))
                 } else {
                     for ci in 0u64..c_in {
                         let x_ch = x_b + ci * l_in
@@ -1888,62 +1722,19 @@ priv fn exec_conv_integer(
         }
     } else if g == 1u64 && kh == 1u64 && kw == 1u64 && sh == 1u64 && sw == 1u64 && pt == 0u64 && pl == 0u64 && pb == 0u64 && pr == 0u64 && w_signed && !x_signed && c_in >= 32u64 {
         // 2D 1x1 pointwise ConvInteger via SIMD u8x32.usdot (W is already [C_out, C_in]!).
-        let w_sums: Vec<i32> = if w_row_sums.len() == c_out {
-            []
-        } else {
-            let ws: Vec<i32> = Vec.with_capacity(c_out)
-            for co in 0u64..c_out {
-                let base = co * c_in
-                let s: i32 = 0i32
-                for ci in 0u64..c_in { s += w.u8s[base + ci].to_i8().to_i32() }
-                ws.push(s)
-            }
-            move ws
-        }
-        let sums_view = if w_row_sums.len() == c_out { w_row_sums } else { w_sums.view_of() }
-        let x_t: Vec<u8> = Vec.filled(hw_in * c_in, 0u8)
-        for n in 0u64..batch {
-            let x_b = n * c_in * hw_in
-            for ci in 0u64..c_in {
-                let src_ch = x_b + ci * hw_in
-                for p in 0u64..hw_in {
-                    x_t[p * c_in + ci] = x.u8s[src_ch + p]
-                }
-            }
-            let x_rsums: Vec<i32> = if wzp != 0i32 {
-                let rs: Vec<i32> = Vec.with_capacity(hw_in)
-                for p in 0u64..hw_in {
-                    let base = p * c_in
-                    let s: i32 = 0i32
-                    for ci in 0u64..c_in { s += x_t[base + ci].to_i32() }
-                    rs.push(s)
-                }
-                move rs
-            } else {
-                []
-            }
-            let y_off = n * c_out * hw_out
-            IntGemm.usdot_packed_nm(
-                hw_out, c_out, c_in,
-                x_t.view_of(), w.u8s.view_of(),
-                false, xzp, [], sums_view,
-                false, wzp, [], x_rsums.view_of(),
-                mut out_i32.slice_mut(y_off, y_off + c_out * hw_out),
-            )
-        }
+        exec_conv_integer_pointwise_usdot(
+            batch, c_in, c_out, hw_in,
+            x.u8s.view_of(), xzp, w.u8s.view_of(), wzp, w_row_sums,
+            mut out_i32.slice_mut(0u64, out_total),
+        )
     } else if g == 1u64 {
         let k_dim = c_in * kh * kw
-        let col: Vec<i32> = Vec.with_capacity(k_dim * hw_out)
-        for _ in 0u64..(k_dim * hw_out) { col.push(0i32) }
+        let col: Vec<i32> = Vec.filled(k_dim * hw_out, 0i32)
         for n in 0u64..batch {
             let x_b = n * c_in * hw_in
             if kh == 1u64 && kw == 1u64 && sh == 1u64 && sw == 1u64 && pt == 0u64 && pl == 0u64 && pb == 0u64 && pr == 0u64 {
                 let sz = c_in * hw_in
-                if x_signed {
-                    for idx in 0u64..sz { col[idx] = x.u8s[x_b + idx].to_i8().to_i32() - xzp }
-                } else {
-                    for idx in 0u64..sz { col[idx] = x.u8s[x_b + idx].to_i32() - xzp }
-                }
+                sub_zp_bytes_to_i32(x.u8s.view_of()[x_b..(x_b + sz)], x_signed, xzp, mut col.slice_mut(0u64, sz))
             } else {
                 for ci in 0u64..c_in {
                     let x_ch = x_b + ci * hw_in
@@ -1979,6 +1770,45 @@ priv fn exec_conv_integer(
     let out_i64: Vec<i64> = Vec.with_capacity(out_total)
     for v in out_i32 { out_i64.push(v.to_i64()) }
     Tensor.from_i64([batch, c_out, h_out, w_out], move out_i64)
+}
+
+priv fn lstm_gate_proj(
+    batch: u64,
+    gates_dim: u64,
+    k_dim: u64,
+    a_u8: [u8],
+    a_zp: i32,
+    w_u8: [u8],
+    w_signed: bool,
+    w_zp: i32,
+    w_packed: bool,
+    w_col_sums: [i32],
+    mut out_i32: [i32],
+) -> Vec<i32> needs { IntGemm } {
+    if w_packed {
+        let rsums: Vec<i32> = if w_zp != 0i32 { compute_u8_row_sums(a_u8, batch, k_dim) } else { [] }
+        let zp = UsdotZpCfg { azp_per_row: false, azp_scalar: a_zp, bzp_per_col: false, bzp_scalar: w_zp }
+        IntGemm.usdot_packed(
+            batch, gates_dim, k_dim, a_u8, w_u8, zp,
+            [], w_col_sums, [], rsums.view_of(),
+            mut out_i32,
+        )
+        return rsums
+    }
+    let adj: Vec<i32> = Vec.with_capacity(batch * k_dim)
+    let rsums: Vec<i32> = Vec.with_capacity(batch)
+    for bi in 0u64..batch {
+        let rs: i32 = 0i32
+        for j in 0u64..k_dim {
+            let v = a_u8[bi * k_dim + j].to_i32() - a_zp
+            adj.push(v)
+            rs += v
+        }
+        rsums.push(rs)
+    }
+    for idx in 0u64..(batch * gates_dim) { out_i32[idx] = 0i32 }
+    i32_gemm_byte_rhs(batch, gates_dim, k_dim, adj.view_of(), w_u8, w_signed, mut out_i32)
+    rsums
 }
 
 /// Executes `com.microsoft.DynamicQuantizeLSTM` (single-direction forward LSTM).
@@ -2048,65 +1878,16 @@ priv fn exec_dynamic_quantize_lstm(
         let h_sc = h_sc_t.f32s[0]
         let h_zp = h_zp_t.u8s[0].to_i32()
 
-        let x_rsums: Vec<i32> = Vec.with_capacity(batch)
-        if w_packed {
-            if w_zp != 0i32 {
-                for bi in 0u64..batch {
-                    let rs: i32 = 0i32
-                    for j in 0u64..in_dim { rs += xq.u8s[bi * in_dim + j].to_i32() }
-                    x_rsums.push(rs)
-                }
-            }
-            IntGemm.usdot_packed(
-                batch, gates_dim, in_dim, xq.u8s.view_of(), w.u8s.view_of(),
-                false, x_zp, [], w_col_sums,
-                false, w_zp, [], x_rsums.view_of(),
-                mut wx_i32.slice_mut(0u64, batch * gates_dim),
-            )
-        } else {
-            let x_adj: Vec<i32> = Vec.with_capacity(batch * in_dim)
-            for bi in 0u64..batch {
-                let rs: i32 = 0i32
-                for j in 0u64..in_dim {
-                    let v = xq.u8s[bi * in_dim + j].to_i32() - x_zp
-                    x_adj.push(v)
-                    rs += v
-                }
-                x_rsums.push(rs)
-            }
-            for idx in 0u64..(batch * gates_dim) { wx_i32[idx] = 0i32 }
-            i32_gemm_byte_rhs(batch, gates_dim, in_dim, x_adj.view_of(), w.u8s.view_of(), w_signed, mut wx_i32.slice_mut(0u64, batch * gates_dim))
-        }
-
-        let h_rsums: Vec<i32> = Vec.with_capacity(batch)
-        if r_packed {
-            if r_zp != 0i32 {
-                for bi in 0u64..batch {
-                    let rs: i32 = 0i32
-                    for j in 0u64..h_dim { rs += hq.u8s[bi * h_dim + j].to_i32() }
-                    h_rsums.push(rs)
-                }
-            }
-            IntGemm.usdot_packed(
-                batch, gates_dim, h_dim, hq.u8s.view_of(), r.u8s.view_of(),
-                false, h_zp, [], r_col_sums,
-                false, r_zp, [], h_rsums.view_of(),
-                mut rh_i32.slice_mut(0u64, batch * gates_dim),
-            )
-        } else {
-            let h_adj: Vec<i32> = Vec.with_capacity(batch * h_dim)
-            for bi in 0u64..batch {
-                let rs: i32 = 0i32
-                for j in 0u64..h_dim {
-                    let v = hq.u8s[bi * h_dim + j].to_i32() - h_zp
-                    h_adj.push(v)
-                    rs += v
-                }
-                h_rsums.push(rs)
-            }
-            for idx in 0u64..(batch * gates_dim) { rh_i32[idx] = 0i32 }
-            i32_gemm_byte_rhs(batch, gates_dim, h_dim, h_adj.view_of(), r.u8s.view_of(), r_signed, mut rh_i32.slice_mut(0u64, batch * gates_dim))
-        }
+        let x_rsums = lstm_gate_proj(
+            batch, gates_dim, in_dim, xq.u8s.view_of(), x_zp,
+            w.u8s.view_of(), w_signed, w_zp, w_packed, w_col_sums,
+            mut wx_i32.slice_mut(0u64, batch * gates_dim),
+        )
+        let h_rsums = lstm_gate_proj(
+            batch, gates_dim, h_dim, hq.u8s.view_of(), h_zp,
+            r.u8s.view_of(), r_signed, r_zp, r_packed, r_col_sums,
+            mut rh_i32.slice_mut(0u64, batch * gates_dim),
+        )
 
         let scale_xw = x_sc * w_sc
         let scale_hr = h_sc * r_sc

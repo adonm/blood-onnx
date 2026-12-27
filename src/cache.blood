@@ -88,6 +88,15 @@ priv fn BinCursor.read_i32_vec(mut c: BinCursor, data: [u8]) -> Vec<i32> fails {
     out
 }
 
+priv fn BinCursor.read_conv1d_attrs(mut c: BinCursor, data: [u8]) -> (u64, u64, u64, u64, u64) fails { Error } {
+    let stride = c.read_u64(data)?
+    let pad_l = c.read_u64(data)?
+    let pad_r = c.read_u64(data)?
+    let dilation = c.read_u64(data)?
+    let group = c.read_u64(data)?
+    (stride, pad_l, pad_r, dilation, group)
+}
+
 priv fn write_u64_vec(mut b: std.bytes.Bytes, xs: [u64]) {
     b.push_u64_le(xs.len())
     for v in xs { b.push_u64_le(v) }
@@ -294,19 +303,11 @@ priv fn read_op(mut c: BinCursor, data: [u8]) -> CompiledOp fails { Error } {
         23u8 => CompiledOp.Squeeze { axes: c.read_i64_vec(data)? }
         24u8 => CompiledOp.Pad { mode: c.read_u8(data)? }
         25u8 => {
-            let stride = c.read_u64(data)?
-            let pad_l = c.read_u64(data)?
-            let pad_r = c.read_u64(data)?
-            let dilation = c.read_u64(data)?
-            let group = c.read_u64(data)?
+            let (stride, pad_l, pad_r, dilation, group) = c.read_conv1d_attrs(data)?
             CompiledOp.Conv1d { stride, pad_l, pad_r, dilation, group }
         }
         26u8 => {
-            let stride = c.read_u64(data)?
-            let pad_l = c.read_u64(data)?
-            let pad_r = c.read_u64(data)?
-            let dilation = c.read_u64(data)?
-            let group = c.read_u64(data)?
+            let (stride, pad_l, pad_r, dilation, group) = c.read_conv1d_attrs(data)?
             let output_padding = c.read_u64(data)?
             CompiledOp.ConvTranspose1d { stride, pad_l, pad_r, dilation, group, output_padding }
         }

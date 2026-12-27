@@ -1,0 +1,14 @@
+# Settings for bandage (dead code, architecture, duplication, complexity).
+public_packages = ["onnx"]
+
+[rules]
+unused-variant = "error"
+unused-field = "error"
+duplicate-function = "error"
+stale-suppression = "error"
+missing-suppression-reason = "error"
+new-access = "warn"
+untested-change = "warn"
+
+[duplication]
+threshold = 1.5

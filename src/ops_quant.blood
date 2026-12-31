@@ -41,7 +41,7 @@ priv fn dql_quantize_chunk(xs: [f32], scale: f32, zp_clamped: f32, mut out: [u8]
     let v_scale = std.simd.f32x8.splat(scale)
     let v_zp = std.simd.f32x8.splat(zp_clamped)
     // IEEE-754 exact round-to-nearest-even for |x| < 2^22 via (x + 1.5*2^23) - 1.5*2^23.
-    let v_magic = std.simd.f32x8.splat(12582912.0f32)
+    let v_magic = std.simd.f32x8.splat(ROUND_MAGIC)
     let i: u64 = 0u64
     while i + 8u64 <= n {
         let v = std.simd.f32x8.load_slice(xs, i)
@@ -66,27 +66,18 @@ priv fn dql_quantize_chunk(xs: [f32], scale: f32, zp_clamped: f32, mut out: [u8]
     }
 }
 
-priv fn exec_dynamic_quantize_linear(x: Tensor) -> (Tensor, Tensor, Tensor) needs { IntGemm } {
+priv fn exec_dynamic_quantize_linear(x: Tensor) -> (Tensor, Tensor, Tensor) needs { IntGemm } fails { Error } {
     let n = x.f32s.len()
     let xs = x.f32s.view_of()
-    let vmin = std.simd.f32x8.splat(0.0f32)
-    let vmax = std.simd.f32x8.splat(0.0f32)
-    let i: u64 = 0u64
-    while i + 8u64 <= n {
-        let v = std.simd.f32x8.load_slice(xs, i)
-        vmin = std.simd.f32x8.min(vmin, v)
-        vmax = std.simd.f32x8.max(vmax, v)
-        i += 8u64
+    let .Some((least, most)) = finite_range(xs) else {
+        fail Error.InferenceFailed { message: "DynamicQuantizeLinear got a NaN or an infinity" }
     }
-    let mn = std.simd.f32x8.reduce_min(vmin)
-    let mx = std.simd.f32x8.reduce_max(vmax)
-    while i < n {
-        let v = xs[i]
-        if v < mn { mn = v }
-        if v > mx { mx = v }
-        i += 1u64
-    }
+    let mn = if least < 0.0f32 { least } else { 0.0f32 }
+    let mx = if most > 0.0f32 { most } else { 0.0f32 }
     let scale = (mx - mn) / 255.0f32
+    if !(scale < std.f32.INFINITY) {
+        fail Error.InferenceFailed { message: "DynamicQuantizeLinear got an infinite range" }
+    }
     if scale == 0.0f32 {
         let out: Vec<u8> = Vec.filled(n, 0u8)
         return (
@@ -1937,11 +1928,11 @@ priv fn exec_dynamic_quantize_lstm(
         let x_slice: Vec<f32> = Vec.with_capacity(batch * in_dim)
         let x_off = t * batch * in_dim
         for i in 0u64..(batch * in_dim) { x_slice.push(x.f32s[x_off + i]) }
-        let (xq, x_sc_t, x_zp_t) = exec_dynamic_quantize_linear(Tensor.from_f32([batch, in_dim], move x_slice))
+        let (xq, x_sc_t, x_zp_t) = exec_dynamic_quantize_linear(Tensor.from_f32([batch, in_dim], move x_slice))?
         let x_sc = x_sc_t.f32s[0]
         let x_zp = x_zp_t.u8s[0].to_i32()
 
-        let (hq, h_sc_t, h_zp_t) = exec_dynamic_quantize_linear(Tensor.from_f32([batch, h_dim], h_cur.clone()))
+        let (hq, h_sc_t, h_zp_t) = exec_dynamic_quantize_linear(Tensor.from_f32([batch, h_dim], h_cur.clone()))?
         let h_sc = h_sc_t.f32s[0]
         let h_zp = h_zp_t.u8s[0].to_i32()
 

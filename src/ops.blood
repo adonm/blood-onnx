@@ -471,20 +471,52 @@ priv fn exec_binary_f32(op_kind: u8, a: Tensor, b: Tensor) -> Tensor fails { Err
         return Tensor.from_f32(a.shape.clone(), move out)
     }
 
-    // General N-D NumPy broadcast
+    // General N-D NumPy broadcast: process each contiguous innermost run with SIMD
     let bc = prepare_binary_broadcast(a.shape.view_of(), b.shape.view_of())?
     if bc.total == 0u64 {
         return Tensor.from_f32(move bc.out_shape, [])
     }
-    let out: Vec<f32> = Vec.with_capacity(bc.total)
-    let coords: Vec<u64> = Vec.filled(bc.out_shape.len(), 0u64)
+    let rank = bc.out_shape.len()
+    if rank == 0u64 {
+        return Tensor.from_f32([], [apply_binop_f32(op_kind, a.f32s[0], b.f32s[0])])
+    }
+    let run = bc.out_shape[rank - 1u64]
+    let step_a = bc.ea[rank - 1u64]
+    let step_b = bc.eb[rank - 1u64]
+    let out: Vec<f32> = Vec.filled(bc.total, 0.0f32)
+    let coords: Vec<u64> = Vec.filled(rank, 0u64)
+    let a_v = a.f32s.view_of()
+    let b_v = b.f32s.view_of()
     let ia: u64 = 0u64
     let ib: u64 = 0u64
-    for _ in 0u64..bc.total {
-        out.push(apply_binop_f32(op_kind, a.f32s[ia], b.f32s[ib]))
-        let (na, nb) = step_binary_broadcast(bc, mut coords.slice_mut(0u64, coords.len()), ia, ib)
-        ia = na
-        ib = nb
+    let pos: u64 = 0u64
+    while pos < bc.total {
+        if step_a == 1u64 && step_b == 1u64 {
+            simd_binop_same_f32(op_kind, a_v[ia..(ia + run)], b_v[ib..(ib + run)], mut out.slice_mut(pos, pos + run))
+        } else if step_a == 1u64 {
+            simd_binop_scalar_rhs_f32(op_kind, a_v[ia..(ia + run)], b_v[ib], mut out.slice_mut(pos, pos + run))
+        } else if step_b == 1u64 {
+            if op_kind == 0u8 || op_kind == 1u8 {
+                simd_binop_scalar_rhs_f32(op_kind, b_v[ib..(ib + run)], a_v[ia], mut out.slice_mut(pos, pos + run))
+            } else {
+                simd_binop_scalar_lhs_f32(op_kind, a_v[ia], b_v[ib..(ib + run)], mut out.slice_mut(pos, pos + run))
+            }
+        } else {
+            let v = apply_binop_f32(op_kind, a_v[ia], b_v[ib])
+            for j in 0u64..run { out[pos + j] = v }
+        }
+        pos += run
+        let d = rank - 1u64
+        while d > 0u64 {
+            d -= 1u64
+            coords[d] += 1u64
+            ia += bc.ea[d]
+            ib += bc.eb[d]
+            if coords[d] < bc.out_shape[d] { break }
+            ia -= coords[d] * bc.ea[d]
+            ib -= coords[d] * bc.eb[d]
+            coords[d] = 0u64
+        }
     }
     Tensor.from_f32(move bc.out_shape, move out)
 }
@@ -1364,29 +1396,15 @@ priv fn exec_softmax(x: Tensor, axis_i64: i64) -> Tensor fails { Error } {
     if total == 0u64 {
         return Tensor.from_f32(x.shape.clone(), [])
     }
-    let out: Vec<f32> = Vec.with_capacity(total)
-    for _ in 0u64..total { out.push(0.0f32) }
-
     if inner == 1u64 {
-        for o in 0u64..outer {
-            let base = o * dim
-            let mx = x.f32s[base]
-            for j in 1u64..dim {
-                if x.f32s[base + j] > mx { mx = x.f32s[base + j] }
-            }
-            let sum: f32 = 0.0f32
-            for j in 0u64..dim {
-                let e = std.f32.exp(x.f32s[base + j] - mx)
-                out[base + j] = e
-                sum += e
-            }
-            let inv = 1.0f32 / sum
-            for j in 0u64..dim {
-                out[base + j] *= inv
-            }
+        let rows = x.f32s.clone()
+        if dim > 0u64 {
+            for o in 0u64..outer { softmax_row(mut rows[(o * dim)..(o * dim + dim)]) }
         }
-        return Tensor.from_f32(x.shape.clone(), move out)
+        return Tensor.from_f32(x.shape.clone(), move rows)
     }
+
+    let out: Vec<f32> = Vec.filled(total, 0.0f32)
 
     for o in 0u64..outer {
         let base_o = o * dim * inner

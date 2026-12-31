@@ -1,0 +1,90 @@
+namespace onnx
+
+test "exp_fast and erf_fast stay close to std over their whole range" {
+    for i in 0u64..8_001u64 {
+        let x = (i.to_f32() - 4_000.0f32) * 0.02f32 // -80 .. 80
+        let want = std.f32.exp(x)
+        assert std.f32.abs(exp_fast(x) - want) <= want * 4e-7f32
+        let y = x * 0.08f32 // -6.4 .. 6.4
+        assert std.f32.abs(erf_fast(y) - std.f32.erf(y)) <= 3e-7f32
+    }
+    assert erf_fast(0.0f32) == 0.0f32
+    assert erf_fast(1000.0f32) == 1.0f32
+    let nan = std.f32.INFINITY - std.f32.INFINITY
+    assert erf_fast(nan) != erf_fast(nan)
+}
+
+test "finite_range finds the ends and refuses NaN and infinity at any place" {
+    for n in [1u64, 7u64, 8u64, 9u64, 21u64] {
+        for at in 0u64..n {
+            let xs: Vec<f32> = Vec.filled(n, 1.0f32)
+            xs[at] = -3.0f32
+            assert finite_range(xs.view_of()) == .Some((-3.0f32, if n == 1u64 { -3.0f32 } else { 1.0f32 }))
+            xs[at] = std.f32.INFINITY
+            assert finite_range(xs.view_of()) == .None
+            xs[at] = std.f32.INFINITY - std.f32.INFINITY
+            assert finite_range(xs.view_of()) == .None
+        }
+    }
+}
+
+test "the packed product equals the plain one for every remainder" {
+    for m in [4u64, 6u64, 7u64, 13u64] {
+        for n in [1u64, 8u64, 16u64, 19u64, 33u64] {
+            for k in [1u64, 5u64, 384u64, 390u64] {
+                // Leading dimensions larger than the matrices: the gap must stay untouched.
+                let lda = k + 2u64
+                let ldb = n + 3u64
+                let ldc = n + 1u64
+                let a: Vec<f32> = []
+                for i in 0u64..(m * lda) { a.push((i * 7u64 % 11u64).to_f32() - 5.0f32) }
+                let b: Vec<f32> = []
+                for i in 0u64..(k * ldb) { b.push((i * 5u64 % 13u64).to_f32() - 6.0f32) }
+                let c: Vec<f32> = Vec.filled(m * ldc, 2.0f32)
+                packed_product(m, n, k, 0.5f32, a.view_of(), lda, b.view_of(), ldb, mut c, ldc)
+                for i in 0u64..m {
+                    for j in 0u64..n {
+                        let sum: f32 = 0.0f32
+                        for p in 0u64..k { sum += a[i * lda + p] * b[p * ldb + j] }
+                        assert c[i * ldc + j] == 2.0f32 + 0.5f32 * sum
+                    }
+                    assert c[i * ldc + n] == 2.0f32
+                }
+            }
+        }
+    }
+}
+
+test "broadcast runs cover a stretched side in every position" {
+    let a = Tensor.from_f32([2u64, 1u64, 3u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32])
+    let b = Tensor.from_f32([1u64, 2u64, 1u64], [10.0f32, 20.0f32])
+    let sum = exec_binary_f32(0u8, a, b)?
+    assert sum.shape == [2u64, 2u64, 3u64]
+    assert sum.f32s == [
+        11.0f32, 12.0f32, 13.0f32, 21.0f32, 22.0f32, 23.0f32,
+        14.0f32, 15.0f32, 16.0f32, 24.0f32, 25.0f32, 26.0f32,
+    ]
+    assert exec_binary_f32(0u8, b, a)?.f32s == sum.f32s
+    let ratio = exec_binary_f32(2u8, b, a)?
+    assert ratio.f32s[0] == 10.0f32
+    assert ratio.f32s[3] == 20.0f32
+}
+
+test "DynamicQuantizeLinear refuses NaN, infinity, and infinite range" {
+    let nan = std.f32.INFINITY - std.f32.INFINITY
+    assert (try run_one(
+        make_node("DynamicQuantizeLinear", ["x"], ["y", "s", "z"]),
+        Map.new(),
+        [("x", Tensor.from_f32([2u64], [1.0f32, nan]))],
+    )).is_err()
+    assert (try run_one(
+        make_node("DynamicQuantizeLinear", ["x"], ["y", "s", "z"]),
+        Map.new(),
+        [("x", Tensor.from_f32([2u64], [1.0f32, std.f32.INFINITY]))],
+    )).is_err()
+    assert (try run_one(
+        make_node("DynamicQuantizeLinear", ["x"], ["y", "s", "z"]),
+        Map.new(),
+        [("x", Tensor.from_f32([2u64], [-3.0e38f32, 3.0e38f32]))],
+    )).is_err()
+}

@@ -1,0 +1,269 @@
+/// Vector kernels shared by the operators: `exp`, `erf`, softmax rows, minimum and maximum, packed `f32` products.
+namespace onnx
+
+/// 1.5 * 2^23: adding it rounds a small `f32` half to even and leaves the integer in the low bits.
+priv const ROUND_MAGIC: f32 = 12_582_912.0f32
+
+/// `e^x`, within 9e-8 relative error for x in [-87, 88]. Smaller inputs give about 1e-38, larger ones about 1.6e38.
+/// Branch-free apart from the clamp, so loops over it vectorize.
+@inline(always)
+@overflow(wrap)
+priv fn exp_fast(x0: f32) -> f32 {
+    let x1 = if x0 < -87.0f32 { -87.0f32 } else { x0 }
+    let x = if x1 > 88.0f32 { 88.0f32 } else { x1 }
+    let z = std.f32.fma(x, 1.442_695_04f32, ROUND_MAGIC)
+    let n = z - ROUND_MAGIC
+    let r = std.f32.fma(n, 2.121_944_4e-4f32, std.f32.fma(n, -0.693_359_375f32, x))
+    let p = std.f32.fma(1.383_680_403e-3f32, r, 8.374_845_885e-3f32)
+    p = std.f32.fma(p, r, 4.166_822_791e-2f32)
+    p = std.f32.fma(p, r, 1.666_641_981e-1f32)
+    p = std.f32.fma(p, r, 4.999_999_206e-1f32)
+    p = std.f32.fma(p, r, 1.000_000_036f32)
+    p = std.f32.fma(p, r, 1.0f32)
+    p * std.f32.from_bits((std.f32.to_bits(z) + 127u32) * 8_388_608u32)
+}
+
+/// `erf(x)`, within 1.2e-7. Two minimax fits: `x * p(x^2)` below 1, `1 - exp(-q(|x|))` above.
+@inline(always)
+priv fn erf_fast(x: f32) -> f32 {
+    let a0 = std.f32.abs(x)
+    let a = if a0 > 4.0f32 { 4.0f32 } else { a0 }
+    let t = a * a
+    let p = std.f32.fma(7.853_857_684e-5f32, t, -8.010_192_514e-4f32)
+    p = std.f32.fma(p, t, 5.188_327_559e-3f32)
+    p = std.f32.fma(p, t, -2.685_381_187e-2f32)
+    p = std.f32.fma(p, t, 1.128_358_515e-1f32)
+    p = std.f32.fma(p, t, -3.761_262_582e-1f32)
+    p = std.f32.fma(p, t, 1.128_379_166f32)
+    let q = std.f32.fma(1.475_610_566e-5f32, a, -3.424_266_046e-4f32)
+    q = std.f32.fma(q, a, 3.614_199_232e-3f32)
+    q = std.f32.fma(q, a, -2.330_125_160e-2f32)
+    q = std.f32.fma(q, a, 1.048_236_908e-1f32)
+    q = std.f32.fma(q, a, 6.371_700_284e-1f32)
+    q = std.f32.fma(q, a, 1.127_237_242f32)
+    q = std.f32.fma(q, a, 3.893_145_167e-4f32)
+    let big = 1.0f32 - exp_fast(-q)
+    let small = a * p
+    let y = if a < 1.0f32 { small } else { big }
+    if x < 0.0f32 { -y } else if x == x { y } else { x }
+}
+
+priv fn erf_in_place(mut xs: [f32]) {
+    for i in 0u64..xs.len() { xs[i] = erf_fast(xs[i]) }
+}
+
+/// Smallest and largest value, or `None` when a value is NaN or infinite.
+priv fn finite_range(xs: [f32]) -> Option<(f32, f32)> {
+    if xs.is_empty() { return .Some((0.0f32, 0.0f32)) }
+    let lo = xs[0]
+    let hi = xs[0]
+    let bad: f32 = 0.0f32
+    let i: u64 = 0u64
+    if xs.len() >= 8u64 {
+        let vlo = std.simd.f32x8.load_slice(xs, 0u64)
+        let vhi = vlo
+        let zero = std.simd.f32x8.splat(0.0f32)
+        let vbad = zero
+        while i + 8u64 <= xs.len() {
+            let v = std.simd.f32x8.load_slice(xs, i)
+            vlo = std.simd.f32x8.min(vlo, v)
+            vhi = std.simd.f32x8.max(vhi, v)
+            vbad = std.simd.f32x8.fma(v, zero, vbad) // stays 0 only for finite values
+            i += 8u64
+        }
+        lo = std.simd.f32x8.reduce_min(vlo)
+        hi = std.simd.f32x8.reduce_max(vhi)
+        bad = std.simd.f32x8.reduce_add(vbad)
+    }
+    while i < xs.len() {
+        let v = xs[i]
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+        bad += v * 0.0f32
+        i += 1u64
+    }
+    if bad == 0.0f32 { .Some((lo, hi)) } else { .None }
+}
+
+priv fn scale_in_place(mut xs: [f32], by: f32) {
+    for i in 0u64..xs.len() { xs[i] *= by }
+}
+
+priv fn exp_shifted(mut xs: [f32], shift: f32) {
+    for i in 0u64..xs.len() { xs[i] = exp_fast(xs[i] - shift) }
+}
+
+priv fn sum_f32(xs: [f32]) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 8u64 <= xs.len() {
+        acc = std.simd.f32x8.add(acc, std.simd.f32x8.load_slice(xs, i))
+        i += 8u64
+    }
+    let total = std.simd.f32x8.reduce_add(acc)
+    while i < xs.len() {
+        total += xs[i]
+        i += 1u64
+    }
+    total
+}
+
+priv fn softmax_row(mut row: [f32]) {
+    let top = row[0]
+    for i in 1u64..row.len() {
+        if row[i] > top { top = row[i] }
+    }
+    exp_shifted(mut row, top)
+    scale_in_place(mut row, 1.0f32 / sum_f32(row))
+}
+
+// ---- Packed matrix product ---------------------------------------------------
+
+priv const PANEL: u64 = 16u64
+priv const DEPTH: u64 = 384u64
+
+/// Adds the products of six rows of `a` with one packed 16-column panel. `out` receives 6 x 16 values.
+priv fn kernel_6x16(
+    a0: [f32], a1: [f32], a2: [f32], a3: [f32], a4: [f32], a5: [f32],
+    panel: [f32],
+    mut out: [f32],
+) {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let l0 = zero
+    let h0 = zero
+    let l1 = zero
+    let h1 = zero
+    let l2 = zero
+    let h2 = zero
+    let l3 = zero
+    let h3 = zero
+    let l4 = zero
+    let h4 = zero
+    let l5 = zero
+    let h5 = zero
+    for p in 0u64..a0.len() {
+        let lo = std.simd.f32x8.load_slice(panel, p * 16u64)
+        let hi = std.simd.f32x8.load_slice(panel, p * 16u64 + 8u64)
+        let x0 = std.simd.f32x8.splat(a0[p])
+        l0 = std.simd.f32x8.fma(x0, lo, l0)
+        h0 = std.simd.f32x8.fma(x0, hi, h0)
+        let x1 = std.simd.f32x8.splat(a1[p])
+        l1 = std.simd.f32x8.fma(x1, lo, l1)
+        h1 = std.simd.f32x8.fma(x1, hi, h1)
+        let x2 = std.simd.f32x8.splat(a2[p])
+        l2 = std.simd.f32x8.fma(x2, lo, l2)
+        h2 = std.simd.f32x8.fma(x2, hi, h2)
+        let x3 = std.simd.f32x8.splat(a3[p])
+        l3 = std.simd.f32x8.fma(x3, lo, l3)
+        h3 = std.simd.f32x8.fma(x3, hi, h3)
+        let x4 = std.simd.f32x8.splat(a4[p])
+        l4 = std.simd.f32x8.fma(x4, lo, l4)
+        h4 = std.simd.f32x8.fma(x4, hi, h4)
+        let x5 = std.simd.f32x8.splat(a5[p])
+        l5 = std.simd.f32x8.fma(x5, lo, l5)
+        h5 = std.simd.f32x8.fma(x5, hi, h5)
+    }
+    std.simd.f32x8.store_slice(l0, mut out, 0u64)
+    std.simd.f32x8.store_slice(h0, mut out, 8u64)
+    std.simd.f32x8.store_slice(l1, mut out, 16u64)
+    std.simd.f32x8.store_slice(h1, mut out, 24u64)
+    std.simd.f32x8.store_slice(l2, mut out, 32u64)
+    std.simd.f32x8.store_slice(h2, mut out, 40u64)
+    std.simd.f32x8.store_slice(l3, mut out, 48u64)
+    std.simd.f32x8.store_slice(h3, mut out, 56u64)
+    std.simd.f32x8.store_slice(l4, mut out, 64u64)
+    std.simd.f32x8.store_slice(h4, mut out, 72u64)
+    std.simd.f32x8.store_slice(l5, mut out, 80u64)
+    std.simd.f32x8.store_slice(h5, mut out, 88u64)
+}
+
+priv fn kernel_1x16(a: [f32], panel: [f32], mut out: [f32]) {
+    let lo = std.simd.f32x8.splat(0.0f32)
+    let hi = lo
+    for p in 0u64..a.len() {
+        let x = std.simd.f32x8.splat(a[p])
+        lo = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(panel, p * 16u64), lo)
+        hi = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(panel, p * 16u64 + 8u64), hi)
+    }
+    std.simd.f32x8.store_slice(lo, mut out, 0u64)
+    std.simd.f32x8.store_slice(hi, mut out, 8u64)
+}
+
+priv fn add_scaled(mut dst: [f32], src: [f32], scale: f32) {
+    for i in 0u64..dst.len() { dst[i] += scale * src[i] }
+}
+
+/// Copies columns `j0..j0 + width` of rows `p0..p0 + depth` of `b` into one zero-padded panel.
+priv fn fill_panel(b: [f32], ldb: u64, p0: u64, depth: u64, j0: u64, width: u64, mut panel: [f32]) {
+    for p in 0u64..depth {
+        let from = (p0 + p) * ldb + j0
+        let to = p * PANEL
+        if width == PANEL {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(b, from), mut panel, to)
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(b, from + 8u64), mut panel, to + 8u64)
+        } else {
+            for x in 0u64..PANEL { panel[to + x] = if x < width { b[from + x] } else { 0.0f32 } }
+        }
+    }
+}
+
+/// `C[.., j0..j0 + width] += alpha * A[.., p0..p0 + depth] @ panel`
+priv fn multiply_panel(
+    m: u64, alpha: f32,
+    a: [f32], lda: u64, p0: u64, depth: u64,
+    panel: [f32],
+    mut c: [f32], ldc: u64, j0: u64, width: u64,
+    mut out: [f32],
+) {
+    let i: u64 = 0u64
+    while i + 6u64 <= m {
+        let at = i * lda + p0
+        kernel_6x16(
+            a[at..(at + depth)],
+            a[(at + lda)..(at + lda + depth)],
+            a[(at + 2u64 * lda)..(at + 2u64 * lda + depth)],
+            a[(at + 3u64 * lda)..(at + 3u64 * lda + depth)],
+            a[(at + 4u64 * lda)..(at + 4u64 * lda + depth)],
+            a[(at + 5u64 * lda)..(at + 5u64 * lda + depth)],
+            panel,
+            mut out,
+        )
+        for r in 0u64..6u64 {
+            let to = (i + r) * ldc + j0
+            add_scaled(mut c[to..(to + width)], out[(r * PANEL)..(r * PANEL + width)], alpha)
+        }
+        i += 6u64
+    }
+    while i < m {
+        let at = i * lda + p0
+        kernel_1x16(a[at..(at + depth)], panel, mut out)
+        let to = i * ldc + j0
+        add_scaled(mut c[to..(to + width)], out[0u64..width], alpha)
+        i += 1u64
+    }
+}
+
+/// `C += alpha * A @ B` for row-major matrices, `A` m x k and `B` k x n, already validated.
+/// `B` is copied into 16-column panels one 384-row block at a time, so the inner loop reads L1 only.
+priv fn packed_product(
+    m: u64, n: u64, k: u64,
+    alpha: f32,
+    a: [f32], lda: u64,
+    b: [f32], ldb: u64,
+    mut c: [f32], ldc: u64,
+) {
+    let panel: Vec<f32> = Vec.filled(DEPTH * PANEL, 0.0f32)
+    let out: Vec<f32> = Vec.filled(6u64 * PANEL, 0.0f32)
+    let p0: u64 = 0u64
+    while p0 < k {
+        let depth = if k - p0 < DEPTH { k - p0 } else { DEPTH }
+        let j0: u64 = 0u64
+        while j0 < n {
+            let width = if n - j0 < PANEL { n - j0 } else { PANEL }
+            fill_panel(b, ldb, p0, depth, j0, width, mut panel)
+            multiply_panel(m, alpha, a, lda, p0, depth, panel[0u64..(depth * PANEL)], mut c, ldc, j0, width, mut out)
+            j0 += width
+        }
+        p0 += depth
+    }
+}

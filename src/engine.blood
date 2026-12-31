@@ -379,8 +379,8 @@ priv fn CompiledGraph.exec_node(
             }
             .Erf => {
                 let x = get_slot(vals.view_of(), consts, ins[0])?
-                let out: Vec<f32> = Vec.with_capacity(x.f32s.len())
-                for v in x.f32s { out.push(std.f32.erf(v)) }
+                let out = x.f32s.clone()
+                erf_in_place(mut out)
                 vals[outs[0]] = .Some(Tensor.from_f32(x.shape.clone(), move out))
             }
             .Relu => {
@@ -437,7 +437,7 @@ priv fn CompiledGraph.exec_node(
             }
             .DynamicQuantizeLinear => {
                 let x = get_slot(vals.view_of(), consts, ins[0])?
-                let (yq, ysc, yzp) = exec_dynamic_quantize_linear(x)
+                let (yq, ysc, yzp) = exec_dynamic_quantize_linear(x)?
                 vals[outs[0]] = .Some(move yq)
                 if outs.len() > 1u64 && outs[1] != std.u64.MAX { vals[outs[1]] = .Some(move ysc) }
                 if outs.len() > 2u64 && outs[2] != std.u64.MAX { vals[outs[2]] = .Some(move yzp) }

@@ -1,5 +1,7 @@
 # blood-onnx
 
+[![BloodPkg](https://bloodpkg.org/badge/adonm/blood-onnx.svg)](https://bloodpkg.org/pkg/adonm/blood-onnx/)
+
 Pure-[Blood](https://github.com/anomalyco/blood) ONNX inference engine: protobuf `ModelProto` decoder (`pkg/proto`), static-slot graph compiler, and `pkg/blas`-backed tensor executor with cache-blocked AVX2/FMA `FastBlas` micro-kernels. Zero `unsafe`, zero FFI, `caps: []`.
 
 ## Supported Operators

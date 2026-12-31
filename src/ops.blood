@@ -935,6 +935,7 @@ priv fn exec_reshape(x: Tensor, shape_t: Tensor, allowzero: i64) -> Tensor fails
             out_shape.push(copied)
             known *= copied
         } else {
+            if v < 0i64 { fail Error.InferenceFailed { message: "Reshape got a negative dimension" } }
             let d = v.to_u64()
             out_shape.push(d)
             known *= d
@@ -1479,4 +1480,38 @@ priv fn exec_reduce(
         for i in 0u64..out_total { out_f32[i] *= inv }
     }
     Tensor.from_f32(move out_shape, move out_f32)
+}
+
+priv fn exec_reduce_l2(x: Tensor, axes: [i64], keepdims: bool) -> Tensor fails { Error } {
+    let squares: Vec<f32> = Vec.with_capacity(x.f32s.len())
+    for v in x.f32s { squares.push(v * v) }
+    let out = exec_reduce(Tensor.from_f32(x.shape.clone(), move squares), axes, keepdims, false)?
+    for i in 0u64..out.f32s.len() { out.f32s[i] = std.f32.sqrt(out.f32s[i]) }
+    move out
+}
+
+/// `Gather` along axis 0 of a table that is still in the model bytes: reads only the rows asked for.
+priv fn exec_gather_mapped(data: [u8], table: MappedTensor, indices: Tensor) -> Tensor fails { Error } {
+    if table.shape.is_empty() { fail Error.InferenceFailed { message: "Gather needs a table of rank 1 or more" } }
+    let rows = table.shape[0]
+    let inner: u64 = 1u64
+    let shape = indices.shape.clone()
+    for d in 1u64..table.shape.len() {
+        inner *= table.shape[d]
+        shape.push(table.shape[d])
+    }
+    if rows * inner != table.raw.count || table.raw.start + table.raw.count * 4u64 > data.len() {
+        fail Error.InvalidInput { message: "model bytes missing or different: use run_mapped with the compiled bytes" }
+    }
+    let out: Vec<f32> = Vec.with_capacity(indices.i64s.len() * inner)
+    for raw in indices.i64s {
+        let i = if raw < 0i64 { raw + rows.to_i64() } else { raw }
+        if i < 0i64 || i.to_u64() >= rows {
+            fail Error.InferenceFailed { message: "Gather index ${raw} out of range for ${rows} rows" }
+        }
+        let from = table.raw.start + i.to_u64() * inner * 4u64
+        let row = data[from..(from + inner * 4u64)]
+        for j in 0u64..inner { out.push(std.f32.from_bits(read_le_u32(row, j * 4u64))) }
+    }
+    Tensor.from_f32(move shape, move out)
 }

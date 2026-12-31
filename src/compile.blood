@@ -53,6 +53,8 @@ priv enum CompiledOp {
     Softmax { axis: i64 }
     ReduceMean { axes: Vec<i64>, keepdims: bool }
     ReduceSum { axes: Vec<i64>, keepdims: bool }
+    ReduceL2 { axes: Vec<i64>, keepdims: bool }
+    Clip
     DynamicQuantizeLinear
     DequantizeLinear { axis: i64 }
     MatMulInteger
@@ -78,6 +80,17 @@ pub struct CompiledGraph {
     priv constants: Vec<Option<Tensor>>,
     priv nodes: Vec<CompiledNode>,
     priv free_after: Vec<Vec<u64>>,
+    priv mapped: Vec<Option<MappedTensor>> = [],
+    priv eager: Vec<u64> = [],
+}
+
+/// `noop_with_empty_axes` changes the meaning of a reduction that names no axes.
+priv fn refuse_noop_axes(n: Node) -> () fails { Error } {
+    let has_axes_input = n.inputs.len() > 1u64 && !n.inputs[1].is_empty()
+    let given = has_axes_input || !find_attr_ints(n.attrs.view_of(), "axes").is_empty()
+    if !given && find_attr_i(n.attrs.view_of(), "noop_with_empty_axes", 0i64) != 0i64 {
+        fail Error.CompileFailed { message: "${n.op_type} with noop_with_empty_axes is not supported" }
+    }
 }
 
 priv fn find_attr_i(attrs: [Attr], name: str, default: i64) -> i64 {
@@ -228,6 +241,12 @@ priv fn compile_graph_direct(move graph: Graph, extra_inputs: Vec<str>) -> Compi
         let k = kv.clone()
         let _ = intern_slot(mut slots, k)
         init_keys.push(k)
+    }
+    let mapped_keys: Vec<str> = Vec.with_capacity(graph.mapped.len())
+    for kv in graph.mapped.keys_view() {
+        let k = kv.clone()
+        let _ = intern_slot(mut slots, k)
+        mapped_keys.push(k)
     }
 
     let compiled_nodes: Vec<CompiledNode> = Vec.with_capacity(graph.nodes.len())
@@ -393,15 +412,30 @@ priv fn compile_graph_direct(move graph: Graph, extra_inputs: Vec<str>) -> Compi
         } else if n.op_type == "Softmax" {
             CompiledOp.Softmax { axis: find_attr_i(attrs, "axis", -1i64) }
         } else if n.op_type == "ReduceMean" {
+            refuse_noop_axes(n)?
             CompiledOp.ReduceMean {
                 axes: find_attr_ints(attrs, "axes"),
                 keepdims: find_attr_i(attrs, "keepdims", 1i64) != 0i64,
             }
         } else if n.op_type == "ReduceSum" {
+            refuse_noop_axes(n)?
             CompiledOp.ReduceSum {
                 axes: find_attr_ints(attrs, "axes"),
                 keepdims: find_attr_i(attrs, "keepdims", 1i64) != 0i64,
             }
+        } else if n.op_type == "ReduceL2" {
+            refuse_noop_axes(n)?
+            CompiledOp.ReduceL2 {
+                axes: find_attr_ints(attrs, "axes"),
+                keepdims: find_attr_i(attrs, "keepdims", 1i64) != 0i64,
+            }
+        } else if n.op_type == "Clip" {
+            for a in attrs {
+                if a.name == "min" || a.name == "max" {
+                    fail Error.CompileFailed { message: "Clip with min and max attributes (opset < 11) is not supported" }
+                }
+            }
+            CompiledOp.Clip
         } else if n.op_type == "DynamicQuantizeLinear" {
             CompiledOp.DynamicQuantizeLinear
         } else if n.op_type == "DequantizeLinear" {
@@ -474,11 +508,39 @@ priv fn compile_graph_direct(move graph: Graph, extra_inputs: Vec<str>) -> Compi
         if sid < num_slots { is_output[sid] = true }
     }
 
+    // Populate mapped-weight slot table and find any mapped weight that cannot stay lazy.
+    // A mapped weight can stay in the model bytes only when every reader is a `Gather` along axis 0.
+    let mapped: Vec<Option<MappedTensor>> = Vec.with_capacity(num_slots)
+    for _ in 0u64..num_slots { mapped.push(.None) }
+    for i in 0u64..mapped_keys.len() {
+        let k = mapped_keys[i]
+        if slots.lookup(k) is .Some(sid) && graph.mapped.remove(k) is .Some(mt) {
+            mapped[sid] = .Some(move mt)
+        }
+    }
+    let table_only: Vec<bool> = Vec.filled(num_slots, true)
+    for ni in 0u64..live_nodes.len() {
+        let is_row_gather = live_nodes[ni].op is .Gather { axis: 0i64 }
+        for ii in 0u64..live_nodes[ni].inputs.len() {
+            let s = live_nodes[ni].inputs[ii]
+            if s < num_slots && !(is_row_gather && ii == 0u64) {
+                table_only[s] = false
+            }
+        }
+    }
+    for s in output_slots {
+        if s < num_slots { table_only[s] = false }
+    }
+    let eager: Vec<u64> = []
+    for s in 0u64..num_slots {
+        if mapped[s].is_some() && !table_only[s] { eager.push(s) }
+    }
+
     // Pre-pack constant INT8 weights in-place for SIMD `u8x32.usdot` GEMM (zero extra weight RAM).
     pack_quantized_weights(mut live_nodes, mut constants, is_output.view_of())
     live_nodes = fuse_matmul_cast_mul(move live_nodes, num_slots, is_output.view_of(), constants.view_of())
 
-    let free_after = compute_free_after(live_nodes.view_of(), num_slots, output_slots.view_of(), constants.view_of())
+    let free_after = compute_free_after(live_nodes.view_of(), num_slots, output_slots.view_of(), constants.view_of(), mapped.view_of())
 
     CompiledGraph {
         id: std.sync.next_unique_id(),
@@ -488,6 +550,8 @@ priv fn compile_graph_direct(move graph: Graph, extra_inputs: Vec<str>) -> Compi
         constants: move constants,
         nodes: move live_nodes,
         free_after: move free_after,
+        mapped: move mapped,
+        eager: move eager,
     }
 }
 
@@ -496,6 +560,7 @@ priv fn compute_free_after(
     num_slots: u64,
     output_slots: [u64],
     constants: [Option<Tensor>],
+    mapped: [Option<MappedTensor>],
 ) -> Vec<Vec<u64>> {
     let n_nodes = live_nodes.len()
     let is_output: Vec<bool> = Vec.with_capacity(num_slots)
@@ -529,7 +594,7 @@ priv fn compute_free_after(
         free_after.push([])
     }
     for sid in 0u64..num_slots {
-        if is_output[sid] || constants[sid] is .Some(_) {
+        if is_output[sid] || constants[sid] is .Some(_) || (sid < mapped.len() && mapped[sid] is .Some(_)) {
             continue
         }
         let lu = last_use[sid]
@@ -837,6 +902,8 @@ priv fn clone_compiled_op(op: CompiledOp) -> CompiledOp {
         .Softmax { axis } => CompiledOp.Softmax { axis },
         .ReduceMean { axes, keepdims } => CompiledOp.ReduceMean { axes: axes.clone(), keepdims },
         .ReduceSum { axes, keepdims } => CompiledOp.ReduceSum { axes: axes.clone(), keepdims },
+        .ReduceL2 { axes, keepdims } => CompiledOp.ReduceL2 { axes: axes.clone(), keepdims },
+        .Clip => CompiledOp.Clip,
         .DynamicQuantizeLinear => CompiledOp.DynamicQuantizeLinear,
         .DequantizeLinear { axis } => CompiledOp.DequantizeLinear { axis },
         .MatMulInteger => CompiledOp.MatMulInteger,
@@ -966,7 +1033,17 @@ priv fn build_sub_compiled_graph(
         }
     }
 
-    let free_after = compute_free_after(sub_nodes.view_of(), next_slot, output_slots.view_of(), constants.view_of())
+    let mapped: Vec<Option<MappedTensor>> = Vec.with_capacity(next_slot)
+    for _ in 0u64..next_slot { mapped.push(.None) }
+    for psid in 0u64..parent.mapped.len() {
+        if slot_remap.lookup(psid) is .Some(cid) {
+            if parent.mapped[psid] is .Some(mt) {
+                mapped[cid] = .Some(MappedTensor { shape: mt.shape.clone(), raw: mt.raw })
+            }
+        }
+    }
+
+    let free_after = compute_free_after(sub_nodes.view_of(), next_slot, output_slots.view_of(), constants.view_of(), mapped.view_of())
     CompiledGraph {
         id: std.sync.next_unique_id(),
         num_slots: next_slot,
@@ -975,6 +1052,8 @@ priv fn build_sub_compiled_graph(
         constants: move constants,
         nodes: move sub_nodes,
         free_after: move free_after,
+        mapped: move mapped,
+        eager: [],
     }
 }
 
@@ -1111,4 +1190,24 @@ pub fn compile_model_bytes(
 ) -> CompiledGraph fails { Error } {
     let model = decode_model(data)?
     compile_graph_owned(move model.graph, [], select_if_then)?
+}
+
+/// Like `compile_model_bytes`, but `f32` tables of at least `map_from` elements that are only read by `Gather`
+/// along axis 0 (word embeddings) stay in `data`: each run reads just the rows it needs.
+/// Pass the same bytes to `run_mapped` / `run_mapped_fast` / `run_mapped_parallel`. Other large weights are loaded as usual.
+pub fn compile_model_mapped(
+    data: [u8],
+    map_from: u64 = 1_048_576u64,
+    select_if_then: bool = true,
+) -> CompiledGraph fails { Error } {
+    let model = decode_model_mapped(data, map_from)?
+    let graph = compile_graph_owned(move model.graph, [], select_if_then)?
+    for s in graph.eager {
+        if graph.mapped[s] is .Some(mt) {
+            graph.constants[s] = .Some(Tensor.from_f32(mt.shape.clone(), read_raw_f32(data, mt.raw)))
+        }
+        graph.mapped[s] = .None
+    }
+    graph.eager.clear()
+    move graph
 }

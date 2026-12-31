@@ -261,6 +261,12 @@ priv fn write_op(mut b: std.bytes.Bytes, op: CompiledOp) {
             write_i32_vec(mut b, w_col_sums.view_of())
             write_i32_vec(mut b, r_col_sums.view_of())
         }
+        .Clip => b.push_byte(56u8)
+        .ReduceL2 { axes, keepdims } => {
+            b.push_byte(57u8)
+            write_i64_vec(mut b, axes.view_of())
+            b.push_byte(if keepdims { 1u8 } else { 0u8 })
+        }
     }
 }
 
@@ -380,6 +386,12 @@ priv fn read_op(mut c: BinCursor, data: [u8]) -> CompiledOp fails { Error } {
             let col_sums = c.read_i32_vec(data)?
             CompiledOp.MatMulIntegerPackedF32 { col_sums: move col_sums, k, n }
         }
+        56u8 => CompiledOp.Clip
+        57u8 => {
+            let axes = c.read_i64_vec(data)?
+            let keepdims = c.read_u8(data)? != 0u8
+            CompiledOp.ReduceL2 { axes: move axes, keepdims }
+        }
         _ => fail Error.DecodeFailed { message: "unknown CompiledOp tag ${tag} in cache" }
     }
 }
@@ -480,7 +492,7 @@ pub fn CompiledGraph.from_bytes(data: [u8]) -> CompiledGraph fails { Error } {
         nodes.push(CompiledNode { op: move op, inputs: move ins, outputs: move outs })
     }
 
-    let free_after = compute_free_after(nodes.view_of(), num_slots, output_slots.view_of(), constants.view_of())
+    let free_after = compute_free_after(nodes.view_of(), num_slots, output_slots.view_of(), constants.view_of(), [])
     CompiledGraph {
         id: std.sync.next_unique_id(),
         num_slots,

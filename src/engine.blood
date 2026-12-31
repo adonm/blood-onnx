@@ -31,19 +31,23 @@ priv fn exec_reduce_node(
     ins: [u64],
     axes: [i64],
     keepdims: bool,
-    is_mean: bool,
+    mode: u8,
 ) -> Tensor fails { Error } {
     let x = get_slot(vals, consts, ins[0])?
     let ax_vec = match get_opt_slot(vals, consts, ins, 1u64) {
         .Some(t) => t.i64s.clone(),
         .None => axes.to_vec(),
     }
-    exec_reduce(x, ax_vec.view_of(), keepdims, is_mean)?
+    if mode == 2u8 {
+        return exec_reduce_l2(x, ax_vec.view_of(), keepdims)?
+    }
+    exec_reduce(x, ax_vec.view_of(), keepdims, mode == 1u8)?
 }
 
 priv fn CompiledGraph.exec_node(
     graph: CompiledGraph,
     ni: u64,
+    mapped_data: [u8],
     mut vals: Vec<Option<Tensor>>,
 ) needs { blas.Blas, IntGemm, GpuAccel } fails { Error } {
     let consts = graph.constants.view_of()
@@ -247,9 +251,13 @@ priv fn CompiledGraph.exec_node(
                 }
             }
             .Gather { axis } => {
-                let d = get_slot(vals.view_of(), consts, ins[0])?
                 let idx = get_slot(vals.view_of(), consts, ins[1])?
-                vals[outs[0]] = .Some(exec_gather(d, idx, axis)?)
+                if ins[0] < graph.mapped.len() && graph.mapped[ins[0]] is .Some(table) {
+                    vals[outs[0]] = .Some(exec_gather_mapped(mapped_data, table, idx)?)
+                } else {
+                    let d = get_slot(vals.view_of(), consts, ins[0])?
+                    vals[outs[0]] = .Some(exec_gather(d, idx, axis)?)
+                }
             }
             .Unsqueeze { axes } => {
                 let x = get_slot(vals.view_of(), consts, ins[0])?
@@ -413,10 +421,19 @@ priv fn CompiledGraph.exec_node(
                 vals[outs[0]] = .Some(exec_softmax(x, axis)?)
             }
             .ReduceMean { axes, keepdims } => {
-                vals[outs[0]] = .Some(exec_reduce_node(vals.view_of(), consts, ins, axes.view_of(), keepdims, true)?)
+                vals[outs[0]] = .Some(exec_reduce_node(vals.view_of(), consts, ins, axes.view_of(), keepdims, 1u8)?)
             }
             .ReduceSum { axes, keepdims } => {
-                vals[outs[0]] = .Some(exec_reduce_node(vals.view_of(), consts, ins, axes.view_of(), keepdims, false)?)
+                vals[outs[0]] = .Some(exec_reduce_node(vals.view_of(), consts, ins, axes.view_of(), keepdims, 0u8)?)
+            }
+            .ReduceL2 { axes, keepdims } => {
+                vals[outs[0]] = .Some(exec_reduce_node(vals.view_of(), consts, ins, axes.view_of(), keepdims, 2u8)?)
+            }
+            .Clip => {
+                let x = get_slot(vals.view_of(), consts, ins[0])?
+                let lo = get_opt_slot(vals.view_of(), consts, ins, 1u64)
+                let hi = get_opt_slot(vals.view_of(), consts, ins, 2u64)
+                vals[outs[0]] = .Some(exec_clip(x, lo, hi)?)
             }
             .DynamicQuantizeLinear => {
                 let x = get_slot(vals.view_of(), consts, ins[0])?
@@ -486,11 +503,12 @@ priv fn CompiledGraph.exec_node(
 
 priv fn CompiledGraph.run_core_vals(
     graph: CompiledGraph,
+    mapped_data: [u8],
     mut vals: Vec<Option<Tensor>>,
 ) -> Vec<Tensor> needs { blas.Blas, IntGemm, GpuAccel } fails { Error } {
     let consts = graph.constants.view_of()
     for ni in 0u64..graph.nodes.len() {
-        graph.exec_node(ni, mut vals)?
+        graph.exec_node(ni, mapped_data, mut vals)?
     }
 
     // Move output tensors out directly when slots are unique, avoiding KV-cache clones.
@@ -549,9 +567,18 @@ pub fn CompiledGraph.run(
     graph: CompiledGraph,
     named_inputs: [(str, Tensor)],
 ) -> Vec<Tensor> needs { blas.Blas } fails { Error } {
+    graph.run_mapped([], named_inputs)?
+}
+
+/// Like `run`, reading any mapped embedding tables directly from `data` (the bytes passed to `compile_model_mapped`).
+pub fn CompiledGraph.run_mapped(
+    graph: CompiledGraph,
+    data: [u8],
+    named_inputs: [(str, Tensor)],
+) -> Vec<Tensor> needs { blas.Blas } fails { Error } {
     let vals = build_vals_borrowed(graph, named_inputs)
     provide { SeqIntGemm, NoGpuAccel } {
-        graph.run_core_vals(mut vals)?
+        graph.run_core_vals(data, mut vals)?
     }
 }
 
@@ -560,9 +587,17 @@ pub fn CompiledGraph.run_fast(
     graph: CompiledGraph,
     named_inputs: [(str, Tensor)],
 ) -> Vec<Tensor> fails { Error } {
-    let vals = build_vals_borrowed(graph, named_inputs)
-    provide { FastBlas, SeqIntGemm, NoGpuAccel } {
-        graph.run_core_vals(mut vals)?
+    graph.run_mapped_fast([], named_inputs)?
+}
+
+/// `run_mapped` with the built-in `FastBlas` provider.
+pub fn CompiledGraph.run_mapped_fast(
+    graph: CompiledGraph,
+    data: [u8],
+    named_inputs: [(str, Tensor)],
+) -> Vec<Tensor> fails { Error } {
+    provide { FastBlas } {
+        graph.run_mapped(data, named_inputs)?
     }
 }
 
@@ -571,9 +606,18 @@ pub fn CompiledGraph.run_parallel(
     graph: CompiledGraph,
     named_inputs: [(str, Tensor)],
 ) -> Vec<Tensor> needs { std.tasks.Tasks } fails { Error } {
+    graph.run_mapped_parallel([], named_inputs)?
+}
+
+/// `run_mapped` using `ParBlas` and `ParIntGemm` on the caller's `std.tasks.Tasks` pool.
+pub fn CompiledGraph.run_mapped_parallel(
+    graph: CompiledGraph,
+    data: [u8],
+    named_inputs: [(str, Tensor)],
+) -> Vec<Tensor> needs { std.tasks.Tasks } fails { Error } {
     let vals = build_vals_borrowed(graph, named_inputs)
     provide { ParBlas, ParIntGemm, NoGpuAccel } {
-        graph.run_core_vals(mut vals)?
+        graph.run_core_vals(data, mut vals)?
     }
 }
 
@@ -584,7 +628,7 @@ pub fn CompiledGraph.run_owned_fast(
 ) -> Vec<Tensor> fails { Error } {
     let vals = build_vals_owned(graph, move named_inputs)
     provide { FastBlas, SeqIntGemm, NoGpuAccel } {
-        graph.run_core_vals(mut vals)?
+        graph.run_core_vals([], mut vals)?
     }
 }
 
@@ -595,7 +639,7 @@ pub fn CompiledGraph.run_owned_parallel(
 ) -> Vec<Tensor> needs { std.tasks.Tasks } fails { Error } {
     let vals = build_vals_owned(graph, move named_inputs)
     provide { ParBlas, ParIntGemm, NoGpuAccel } {
-        graph.run_core_vals(mut vals)?
+        graph.run_core_vals([], mut vals)?
     }
 }
 
@@ -645,7 +689,7 @@ pub fn CompiledGraph.run_with_gpu(
 ) -> Vec<Tensor> needs { std.tasks.Tasks, GpuAccel } fails { Error } {
     let vals = build_vals_borrowed(graph, named_inputs)
     provide { ParBlas, ParIntGemm } {
-        graph.run_core_vals(mut vals)?
+        graph.run_core_vals([], mut vals)?
     }
 }
 
@@ -656,6 +700,6 @@ pub fn CompiledGraph.run_owned_with_gpu(
 ) -> Vec<Tensor> needs { std.tasks.Tasks, GpuAccel } fails { Error } {
     let vals = build_vals_owned(graph, move named_inputs)
     provide { ParBlas, ParIntGemm } {
-        graph.run_core_vals(mut vals)?
+        graph.run_core_vals([], mut vals)?
     }
 }

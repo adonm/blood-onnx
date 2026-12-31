@@ -36,16 +36,16 @@ priv fn read_byte_as_i32(t: Tensor, idx: u64) -> i32 {
     }
 }
 
-priv fn dql_quantize_chunk(xs: [f32], inv_scale: f32, zp_clamped: f32, mut out: [u8]) {
+priv fn dql_quantize_chunk(xs: [f32], scale: f32, zp_clamped: f32, mut out: [u8]) {
     let n = out.len()
-    let v_inv = std.simd.f32x8.splat(inv_scale)
+    let v_scale = std.simd.f32x8.splat(scale)
     let v_zp = std.simd.f32x8.splat(zp_clamped)
     // IEEE-754 exact round-to-nearest-even for |x| < 2^22 via (x + 1.5*2^23) - 1.5*2^23.
     let v_magic = std.simd.f32x8.splat(12582912.0f32)
     let i: u64 = 0u64
     while i + 8u64 <= n {
         let v = std.simd.f32x8.load_slice(xs, i)
-        let scaled = std.simd.f32x8.mul(v, v_inv)
+        let scaled = std.simd.f32x8.div(v, v_scale)
         let rounded = std.simd.f32x8.sub(std.simd.f32x8.add(scaled, v_magic), v_magic)
         let qf = std.simd.f32x8.clamp(std.simd.f32x8.add(rounded, v_zp), 0.0f32, 255.0f32)
         let qi = std.simd.u32x8.to_array(std.simd.f32x8.to_u32(qf))
@@ -60,7 +60,7 @@ priv fn dql_quantize_chunk(xs: [f32], inv_scale: f32, zp_clamped: f32, mut out: 
         i += 8u64
     }
     while i < n {
-        let q = round_ties_even_f32(xs[i] * inv_scale) + zp_clamped
+        let q = round_ties_even_f32(xs[i] / scale) + zp_clamped
         out[i] = clamp_u8_f32(q)
         i += 1u64
     }
@@ -95,12 +95,11 @@ priv fn exec_dynamic_quantize_linear(x: Tensor) -> (Tensor, Tensor, Tensor) need
             Tensor.from_u8([], [0u8]),
         )
     }
-    let inv_scale = 1.0f32 / scale
-    let zp_f = round_ties_even_f32((-mn) * inv_scale)
+    let zp_f = round_ties_even_f32((-mn) / scale)
     let zp_u8 = clamp_u8_f32(zp_f)
     let zp_clamped = zp_u8.to_f32()
     let out: Vec<u8> = Vec.filled(n, 0u8)
-    IntGemm.dql_quantize(xs, inv_scale, zp_clamped, mut out.slice_mut(0u64, n))
+    IntGemm.dql_quantize(xs, scale, zp_clamped, mut out.slice_mut(0u64, n))
     (
         Tensor.from_u8(x.shape.clone(), move out),
         Tensor.from_f32([], [scale]),
@@ -1010,7 +1009,7 @@ priv service IntGemm {
         azp_rows: [i32], col_sums: [i32], bzp_cols: [i32], row_sums: [i32], mut c_nm: [i32],
     )
     fn depthwise_conv1d(c_in: u64, cfg: DepthwiseConv1dCfg, x_u8: [u8], w_u8: [u8], mut y_out: [i32])
-    fn dql_quantize(xs: [f32], inv_scale: f32, zp_clamped: f32, mut out: [u8])
+    fn dql_quantize(xs: [f32], scale: f32, zp_clamped: f32, mut out: [u8])
     fn sigmoid_f32(xs: [f32], mut out: [f32])
 }
 
@@ -1036,8 +1035,8 @@ priv layer SeqIntGemm: IntGemm {
     fn depthwise_conv1d(c_in: u64, cfg: DepthwiseConv1dCfg, x_u8: [u8], w_u8: [u8], mut y_out: [i32]) {
         depthwise_conv1d_i8_chunk(0u64, c_in, cfg, x_u8, w_u8, mut y_out)
     }
-    fn dql_quantize(xs: [f32], inv_scale: f32, zp_clamped: f32, mut out: [u8]) {
-        dql_quantize_chunk(xs, inv_scale, zp_clamped, mut out)
+    fn dql_quantize(xs: [f32], scale: f32, zp_clamped: f32, mut out: [u8]) {
+        dql_quantize_chunk(xs, scale, zp_clamped, mut out)
     }
     fn sigmoid_f32(xs: [f32], mut out: [f32]) {
         for i in 0u64..out.len() { out[i] = 1.0f32 / (1.0f32 + std.f32.exp(-xs[i])) }
@@ -1163,7 +1162,7 @@ priv layer ParIntGemm: IntGemm needs { std.tasks.Tasks } {
         }
         depthwise_conv1d_i8_chunk(0u64, c_in, cfg, x_u8, w_u8, mut y_out)
     }
-    fn dql_quantize(xs: [f32], inv_scale: f32, zp_clamped: f32, mut out: [u8]) {
+    fn dql_quantize(xs: [f32], scale: f32, zp_clamped: f32, mut out: [u8]) {
         let n = out.len()
         let w = std.tasks.Tasks.width()
         if w > 1u64 && n >= 32_768u64 {
@@ -1172,11 +1171,11 @@ priv layer ParIntGemm: IntGemm needs { std.tasks.Tasks } {
             std.tasks.par_for_chunks_mut(mut out[0u64..n], chunk) { ci, mut o_chunk =>
                 let off = ci * chunk
                 let len = o_chunk.len()
-                dql_quantize_chunk(xs[off..(off + len)], inv_scale, zp_clamped, mut o_chunk)
+                dql_quantize_chunk(xs[off..(off + len)], scale, zp_clamped, mut o_chunk)
             }
             return
         }
-        dql_quantize_chunk(xs, inv_scale, zp_clamped, mut out)
+        dql_quantize_chunk(xs, scale, zp_clamped, mut out)
     }
     fn sigmoid_f32(xs: [f32], mut out: [f32]) {
         let n = out.len()
@@ -1482,10 +1481,12 @@ priv fn exec_matmul_integer(
         fail Error.InferenceFailed { message: "MatMulInteger inner dim mismatch ${k} vs ${k2}" }
     }
 
+    if (!a.is_bytes() && !a.is_int) || (!b.is_bytes() && !b.is_int) {
+        fail Error.InferenceFailed { message: "MatMulInteger needs 8-bit integer inputs" }
+    }
     let (azp_scalar, azp_per_row) = parse_zp_mode(azp_opt)
     let (bzp_scalar, bzp_per_col) = parse_zp_mode(bzp_opt)
     let a_signed = a.dtype == DTYPE_INT8
-    let b_signed = b.dtype == DTYPE_INT8
 
     // Fast path: 2D/3D/4D A @ 2D B -> fold all leading batch dims of A into M_total!
     if rb == 2u64 {
@@ -1508,15 +1509,27 @@ priv fn exec_matmul_integer(
             } else { azp_scalar }
             let base = i * k
             let rsum: i32 = 0i32
-            if a_signed {
-                for p in 0u64..k {
-                    let v = a.u8s[base + p].to_i8().to_i32() - zp_i
-                    a_i32.push(v)
-                    rsum += v
+            if a.is_bytes() {
+                if a_signed {
+                    for p in 0u64..k {
+                        let v = a.u8s[base + p].to_i8().to_i32() - zp_i
+                        a_i32.push(v)
+                        rsum += v
+                    }
+                } else {
+                    for p in 0u64..k {
+                        let v = a.u8s[base + p].to_i32() - zp_i
+                        a_i32.push(v)
+                        rsum += v
+                    }
                 }
             } else {
                 for p in 0u64..k {
-                    let v = a.u8s[base + p].to_i32() - zp_i
+                    let raw = a.i64s[base + p]
+                    if raw < -128i64 || raw > 255i64 {
+                        fail Error.InferenceFailed { message: "MatMulInteger needs 8-bit integer inputs" }
+                    }
+                    let v = raw.to_i32() - zp_i
                     a_i32.push(v)
                     rsum += v
                 }
@@ -1524,9 +1537,30 @@ priv fn exec_matmul_integer(
             row_sums.push(rsum)
         }
 
+        let b_buf: Vec<u8> = []
+        let b_signed = b.dtype == DTYPE_INT8
+        if !b.is_bytes() {
+            let has_neg = false
+            let has_hi = false
+            for raw in b.i64s {
+                if raw < -128i64 || raw > 255i64 {
+                    fail Error.InferenceFailed { message: "MatMulInteger needs 8-bit integer inputs" }
+                }
+                if raw < 0i64 { has_neg = true }
+                if raw > 127i64 { has_hi = true }
+            }
+            if has_neg && has_hi {
+                fail Error.InferenceFailed { message: "MatMulInteger RHS mixes signed and unsigned 8-bit values" }
+            }
+            b_signed = has_neg
+            b_buf = Vec.with_capacity(b.i64s.len())
+            for raw in b.i64s { b_buf.push((raw & 0xFFi64).to_u8()) }
+        }
+        let b_bytes = if b.is_bytes() { b.u8s.view_of() } else { b_buf.view_of() }
+
         let c_i32: Vec<i32> = Vec.with_capacity(total_c)
         for _ in 0u64..total_c { c_i32.push(0i32) }
-        i32_gemm_byte_rhs(m_total, n, k, a_i32.view_of(), b.u8s.view_of(), b_signed, mut c_i32.slice_mut(0u64, total_c))
+        i32_gemm_byte_rhs(m_total, n, k, a_i32.view_of(), b_bytes, b_signed, mut c_i32.slice_mut(0u64, total_c))
 
         if need_bzp {
             for i in 0u64..m_total {

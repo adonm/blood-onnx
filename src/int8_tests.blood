@@ -1,0 +1,259 @@
+namespace onnx
+
+priv fn make_node(op: str, inputs: Vec<str>, outputs: Vec<str>) -> Node {
+    Node { op_type: op.clone(), inputs: inputs.clone(), outputs: outputs.clone() }
+}
+
+priv fn run_one(move n: Node, move inits: Map<str, Tensor>, inputs: [(str, Tensor)]) -> Vec<Tensor> fails { Error } {
+    let names: Vec<str> = []
+    for i in 0u64..inputs.len() {
+        let (nm, _) = inputs[i]
+        names.push(nm.clone())
+    }
+    let outs = n.outputs.clone()
+    let g = compile_graph(Graph { nodes: [move n], initializers: move inits, inputs: move names, outputs: move outs })?
+    g.run_fast(inputs)?
+}
+
+test "DynamicQuantizeLinear follows the ONNX operator examples" {
+    // Values from the operator's reference tests (onnx/onnx, DynamicQuantizeLinear).
+    let outs = run_one(
+        make_node("DynamicQuantizeLinear", ["x"], ["y", "s", "z"]),
+        Map.new(),
+        [("x", Tensor.from_f32([6u64], [0.0f32, 2.0f32, -3.0f32, -2.5f32, 1.34f32, 0.5f32]))],
+    )?
+    assert outs[0].u8s == [153u8, 255u8, 0u8, 26u8, 221u8, 179u8]
+    assert approx_eq(outs[1].f32s[0], 0.019607844f32, 1e-8f32)
+    assert outs[2].u8s == [153u8]
+
+    let all_negative = run_one(
+        make_node("DynamicQuantizeLinear", ["x"], ["y", "s", "z"]),
+        Map.new(),
+        [("x", Tensor.from_f32([6u64], [-1.0f32, -2.1f32, -1.3f32, -2.5f32, -3.34f32, -4.0f32]))],
+    )?
+    assert all_negative[0].u8s == [191u8, 121u8, 172u8, 96u8, 42u8, 0u8]
+    assert all_negative[2].u8s == [255u8]
+}
+
+test "a constant zero input quantizes without dividing by zero" {
+    let outs = run_one(
+        make_node("DynamicQuantizeLinear", ["x"], ["y", "s", "z"]),
+        Map.new(),
+        [("x", Tensor.from_f32([2u64], [0.0f32, 0.0f32]))],
+    )?
+    assert outs[0].u8s == [0u8, 0u8]
+    assert outs[1].f32s == [1.0f32]
+}
+
+test "MatMulInteger follows the ONNX operator example" {
+    let a: Vec<i64> = [11i64, 7i64, 3i64, 10i64, 6i64, 2i64, 9i64, 5i64, 1i64, 8i64, 4i64, 0i64]
+    let outs = run_one(
+        make_node("MatMulInteger", ["a", "b", "az", "bz"], ["y"]),
+        Map.new(),
+        [
+            ("a", Tensor.from_i64([4u64, 3u64], move a)),
+            ("b", Tensor.from_i64([3u64, 2u64], [1i64, 4i64, 2i64, 5i64, 3i64, 6i64])),
+            ("az", Tensor.from_i64([1u64], [12i64])),
+            ("bz", Tensor.from_i64([1u64], [0i64])),
+        ],
+    )?
+    assert outs[0].shape == [4u64, 2u64]
+    assert outs[0].i64s == [-38i64, -83i64, -44i64, -98i64, -50i64, -113i64, -56i64, -128i64]
+}
+
+test "MatMulInteger is exact at the extremes and for every tail length" {
+    // 255 * 127 twice does not fit in 16 bits: kernels that add pairs in i16 saturate here.
+    for k in [1u64, 2u64, 15u64, 16u64, 17u64, 33u64] {
+        for n in [1u64, 3u64, 4u64, 5u64, 9u64] {
+            let a: Vec<u8> = []
+            let b: Vec<u8> = []
+            for i in 0u64..(2u64 * k) { a.push(if i % 3u64 == 0u64 { 255u8 } else { (i * 37u64 % 256u64).to_u8() }) }
+            for i in 0u64..(k * n) {
+                let sv: i32 = if i % 2u64 == 0u64 { 127i32 } else { -128i32 + (i * 11u64 % 90u64).to_i32() }
+                b.push((sv & 0xFFi32).to_u8())
+            }
+            let want: Vec<i64> = []
+            for i in 0u64..2u64 {
+                for j in 0u64..n {
+                    let sum: i64 = 0i64
+                    for p in 0u64..k {
+                        let av = a[i * k + p].to_i64()
+                        let bv = b[p * n + j].to_i8().to_i64()
+                        sum += (av - 131i64) * (bv - 5i64)
+                    }
+                    want.push(sum)
+                }
+            }
+            let inits: Map<str, Tensor> = Map.new()
+            inits.insert("b", Tensor.from_i8([k, n], move b))
+            inits.insert("az", Tensor.from_u8([], [131u8]))
+            inits.insert("bz", Tensor.from_i8([1u64], [5u8]))
+            let outs = run_one(make_node("MatMulInteger", ["a", "b", "az", "bz"], ["y"]), move inits, [("a", Tensor.from_u8([2u64, k], move a))])?
+            assert outs[0].i64s == want
+        }
+    }
+}
+
+test "Equal compares every element and Where broadcasts" {
+    let eq = run_one(
+        make_node("Equal", ["a", "b"], ["y"]),
+        Map.new(),
+        [("a", Tensor.from_i64([3u64], [1i64, 2i64, 3i64])), ("b", Tensor.from_i64([3u64], [1i64, 5i64, 3i64]))],
+    )?
+    assert eq[0].i64s == [1i64, 0i64, 1i64]
+    let wh = run_one(
+        make_node("Where", ["c", "x", "y"], ["o"]),
+        Map.new(),
+        [
+            ("c", Tensor.from_i64([2u64, 1u64], [1i64, 0i64])),
+            ("x", Tensor.from_f32([], [9.0f32])),
+            ("y", Tensor.from_f32([1u64, 3u64], [1.0f32, 2.0f32, 3.0f32])),
+        ],
+    )?
+    assert wh[0].shape == [2u64, 3u64]
+    assert wh[0].f32s == [9.0f32, 9.0f32, 9.0f32, 1.0f32, 2.0f32, 3.0f32]
+}
+
+test "Cast to bool keeps every non-zero value true" {
+    let n = Node { op_type: "Cast", inputs: ["x"], outputs: ["y"], attrs: [Attr { name: "to", i: .Some(9i64) }] }
+    let outs = run_one(move n, Map.new(), [("x", Tensor.from_f32([4u64], [0.0f32, 0.5f32, -2.0f32, 1.0f32]))])?
+    assert outs[0].i64s == [0i64, 1i64, 1i64, 1i64]
+}
+
+test "Expand, Clip, Sub and ReduceL2" {
+    let ex = run_one(
+        make_node("Expand", ["x", "s"], ["y"]),
+        Map.new(),
+        [("x", Tensor.from_i64([2u64, 1u64], [4i64, 7i64])), ("s", Tensor.from_i64([2u64], [1i64, 2i64]))],
+    )?
+    assert ex[0].i64s == [4i64, 4i64, 7i64, 7i64]
+    let cl = run_one(
+        make_node("Clip", ["x", "lo", ""], ["y"]),
+        Map.new(),
+        [("x", Tensor.from_f32([3u64], [-1.0f32, 0.5f32, 8.0f32])), ("lo", Tensor.from_f32([], [0.0f32]))],
+    )?
+    assert cl[0].f32s == [0.0f32, 0.5f32, 8.0f32]
+    let sb = run_one(
+        make_node("Sub", ["a", "b"], ["y"]),
+        Map.new(),
+        [("a", Tensor.from_f32([], [1.0f32])), ("b", Tensor.from_f32([2u64], [0.25f32, 1.0f32]))],
+    )?
+    assert sb[0].f32s == [0.75f32, 0.0f32]
+    let l2 = Node { op_type: "ReduceL2", inputs: ["x"], outputs: ["y"], attrs: [Attr { name: "axes", ints: [1i64] }] }
+    let norm = run_one(move l2, Map.new(), [("x", Tensor.from_f32([1u64, 2u64], [3.0f32, 4.0f32]))])?
+    assert norm[0].shape == [1u64, 1u64]
+    assert norm[0].f32s == [5.0f32]
+
+    // Binary cache round-trip for Clip + ReduceL2
+    let g_cache = compile_graph(Graph {
+        nodes: [
+            make_node("Clip", ["x", "lo", ""], ["c"]),
+            Node { op_type: "ReduceL2", inputs: ["c"], outputs: ["y"], attrs: [Attr { name: "axes", ints: [1i64] }] },
+        ],
+        initializers: Map.new(),
+        inputs: ["x", "lo"],
+        outputs: ["y"],
+    })?
+    let cached = CompiledGraph.from_bytes(g_cache.to_bytes().view_of())?
+    let cached_out = cached.run_fast([
+        ("x", Tensor.from_f32([1u64, 2u64], [-3.0f32, 4.0f32])),
+        ("lo", Tensor.from_f32([], [0.0f32])),
+    ])?
+    assert cached_out[0].f32s == [4.0f32]
+}
+
+test "unsupported opset attributes and negative shape dimensions are refused" {
+    let bad_clip = Node { op_type: "Clip", inputs: ["x"], outputs: ["y"], attrs: [Attr { name: "min", f: .Some(0.0f32) }] }
+    assert (try compile_graph(Graph { nodes: [move bad_clip], initializers: Map.new(), inputs: ["x"], outputs: ["y"] })).is_err()
+
+    let bad_red = Node { op_type: "ReduceSum", inputs: ["x"], outputs: ["y"], attrs: [Attr { name: "noop_with_empty_axes", i: .Some(1i64) }] }
+    assert (try compile_graph(Graph { nodes: [move bad_red], initializers: Map.new(), inputs: ["x"], outputs: ["y"] })).is_err()
+
+    let bad_l2 = Node { op_type: "ReduceL2", inputs: ["x"], outputs: ["y"], attrs: [Attr { name: "noop_with_empty_axes", i: .Some(1i64) }] }
+    assert (try compile_graph(Graph { nodes: [move bad_l2], initializers: Map.new(), inputs: ["x"], outputs: ["y"] })).is_err()
+
+    assert (try exec_reshape(Tensor.from_f32([2u64], [1.0f32, 2.0f32]), Tensor.from_i64([1u64], [-2i64]), 0i64)).is_err()
+    assert (try exec_expand(Tensor.from_f32([2u64], [1.0f32, 2.0f32]), Tensor.from_i64([1u64], [-1i64]))).is_err()
+}
+
+/// A ModelProto with one Gather over a 3 x 2 float table, written field by field.
+priv fn table_model() -> Vec<u8> {
+    let raw = std.bytes.Bytes.new()
+    for v in [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32] { raw.push_u32_le(std.f32.to_bits(v)) }
+    let table = std.bytes.Bytes.new()
+    table.push_bytes([0x08u8, 3u8, 0x08u8, 2u8, 0x10u8, 1u8, 0x42u8, 1u8])
+    table.push_str("w")
+    table.push_bytes([0x4au8, 24u8])
+    table.push_bytes(raw.view_of())
+    let gather = std.bytes.Bytes.new()
+    gather.push_bytes([0x0au8, 1u8])
+    gather.push_str("w")
+    gather.push_bytes([0x0au8, 1u8])
+    gather.push_str("i")
+    gather.push_bytes([0x12u8, 1u8])
+    gather.push_str("y")
+    gather.push_bytes([0x22u8, 6u8])
+    gather.push_str("Gather")
+    let graph = std.bytes.Bytes.new()
+    graph.push_bytes([0x0au8, gather.len().to_u8()])
+    graph.push_bytes(gather.view_of())
+    graph.push_bytes([0x2au8, table.len().to_u8()])
+    graph.push_bytes(table.view_of())
+    graph.push_bytes([0x5au8, 3u8, 0x0au8, 1u8])
+    graph.push_str("i")
+    graph.push_bytes([0x62u8, 3u8, 0x0au8, 1u8])
+    graph.push_str("y")
+    let model = std.bytes.Bytes.new()
+    model.push_bytes([0x3au8, graph.len().to_u8()])
+    model.push_bytes(graph.view_of())
+    std.bytes.Bytes.into_vec(move model)
+}
+
+test "a mapped table gives the same rows as a loaded one" {
+    let bytes = table_model()
+    let loaded = compile_model_bytes(bytes.view_of())?
+    let mapped = compile_model_mapped(bytes.view_of(), 6u64)?
+    let ask: Vec<(str, Tensor)> = [("i", Tensor.from_i64([3u64], [2i64, 0i64, -1i64]))]
+    let a = loaded.run_fast(ask.view_of())?
+    let b = mapped.run_mapped_fast(bytes.view_of(), ask.view_of())?
+    assert a[0].f32s == [5.0f32, 6.0f32, 1.0f32, 2.0f32, 5.0f32, 6.0f32]
+    assert a[0] == b[0]
+}
+
+test "a mapped table without its bytes, or a row outside it, is an error" {
+    let bytes = table_model()
+    let mapped = compile_model_mapped(bytes.view_of(), 6u64)?
+    let ok: Vec<(str, Tensor)> = [("i", Tensor.from_i64([1u64], [0i64]))]
+    assert (try mapped.run_fast(ok.view_of())).is_err()
+    let out: Vec<(str, Tensor)> = [("i", Tensor.from_i64([1u64], [3i64]))]
+    assert (try mapped.run_mapped_fast(bytes.view_of(), out.view_of())).is_err()
+}
+
+test "empty dimensions and a one-element side keep the right shape" {
+    let none = Tensor.from_f32([2u64, 0u64], [])
+    assert exec_binary_f32(0u8, none, Tensor.from_f32([0u64], []))?.shape == [2u64, 0u64]
+    let three = Tensor.from_f32([3u64], [1.0f32, 2.0f32, 3.0f32])
+    let one = Tensor.from_f32([1u64, 1u64], [1.0f32])
+    assert exec_binary_f32(0u8, three, one)?.shape == [1u64, 3u64]
+    assert exec_binary_f32(1u8, one, three)?.shape == [1u64, 3u64]
+    let zeros = run_one(
+        make_node("MatMulInteger", ["a", "b", "az", "bz"], ["y"]),
+        Map.new(),
+        [
+            ("a", Tensor.from_u8([2u64, 0u64], [])),
+            ("b", Tensor.from_i8([0u64, 3u64], [])),
+            ("az", Tensor.from_u8([], [1u8])),
+            ("bz", Tensor.from_i8([], [1u8])),
+        ],
+    )?
+    assert zeros[0].i64s == [0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+}
+
+test "an initializer that does not fill its shape is refused" {
+    let bytes = table_model()
+    for i in 0u64..(bytes.len() - 3u64) {
+        if bytes[i] == 0x08u8 && bytes[i + 1u64] == 3u8 && bytes[i + 2u64] == 0x08u8 { bytes[i + 1u64] = 4u8 }
+    }
+    assert (try decode_model(bytes.view_of())).is_err()
+    assert (try decode_model_mapped(bytes.view_of(), 6u64)).is_err()
+}

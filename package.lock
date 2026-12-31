@@ -10,6 +10,24 @@ Lock {
       path: "pkg/blas"
     }
     LockedDep {
+      name: "bnaga"
+      url: "https://github.com/Joseluk/bgpu.git"
+      version: "0.1.4"
+      ref: "refs/tags/v0.1.5"
+      commit: "320d8dc0f6cac5428bd3a4b7a96ba4095af1cdbd"
+      hash: "blake3:e2bfba3bf562ae5403c319caefdda3cfef6435db756ce573be8e2d8a8d51e71a"
+      path: "pkg/bnaga"
+    }
+    LockedDep {
+      name: "pool"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:d694ee1bfc73ed784a47242e7c0dddf6955efb87b9cde068dee91b599ee95dfc"
+      path: "pkg/pool"
+    }
+    LockedDep {
       name: "proto"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

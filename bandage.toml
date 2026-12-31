@@ -1,5 +1,5 @@
 # Settings for bandage (dead code, architecture, duplication, complexity).
-public_packages = ["onnx"]
+public_packages = ["onnx", "onnx_vk"]
 
 [rules]
 unused-variant = "error"

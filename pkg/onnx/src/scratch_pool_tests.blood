@@ -1,0 +1,186 @@
+namespace onnx
+
+test "scratch_size_class rounds up to powers of two with 256 minimum" {
+    assert scratch_size_class(0u64) == 256u64
+    assert scratch_size_class(1u64) == 256u64
+    assert scratch_size_class(256u64) == 256u64
+    assert scratch_size_class(257u64) == 512u64
+    assert scratch_size_class(512u64) == 512u64
+    assert scratch_size_class(513u64) == 1024u64
+    assert scratch_size_class(4096u64) == 4096u64
+    assert scratch_size_class(4097u64) == 8192u64
+    assert scratch_size_class(std.u64.MAX) == std.u64.MAX
+}
+
+test "TensorScratchPool default constructor and acquire/release/LIFO reuse" {
+    let def_pool = TensorScratchPool.new()?
+    assert def_pool.stats().idle == 0u64
+
+    let pool = TensorScratchPool.new(4u64, 2u64)?
+    let st0 = pool.stats()
+    assert st0.hits == 0u64
+    assert st0.misses == 0u64
+    assert st0.idle == 0u64
+    assert st0.in_use == 0u64
+
+    // First acquire in 256 class -> miss, zero-initialized with exact length
+    let l1 = pool.acquire(100u64)?
+    assert l1.size_class == 256u64
+    assert l1.buf.len() == 100u64
+    for i in 0u64..100u64 {
+        assert l1.buf[i] == 0.0f32
+    }
+    // Mutate buffer contents to verify reuse clears/re-zeroes it
+    l1.buf[0] = 42.0f32
+    l1.buf[99] = -7.5f32
+
+    let st1 = pool.stats()
+    assert st1.misses == 1u64
+    assert st1.hits == 0u64
+    assert st1.in_use == 1u64
+    assert st1.idle == 0u64
+
+    // Second acquire while l1 is still checked out -> miss
+    match (try pool.acquire(200u64)) {
+        .Ok(l2) => {
+            assert l2.size_class == 256u64
+            assert l2.buf.len() == 200u64
+            l2.buf[0] = 99.0f32
+            assert pool.stats().misses == 2u64
+            assert pool.stats().in_use == 2u64
+            // Release l1 then l2; LIFO returns l2 on next acquire
+            pool.release(move l1)
+            pool.release(move l2)
+        }
+        .Err(_) => {
+            pool.discard(move l1)
+            assert false
+        }
+    }
+
+    let st_idle = pool.stats()
+    assert st_idle.idle == 2u64
+    assert st_idle.in_use == 0u64
+
+    // Acquire with different requested len in same 256 class -> hit, zeroed to new length
+    let l3 = pool.acquire(50u64)?
+    assert l3.size_class == 256u64
+    assert l3.buf.len() == 50u64
+    for i in 0u64..50u64 {
+        assert l3.buf[i] == 0.0f32
+    }
+    let st_hit = pool.stats()
+    assert st_hit.hits == 1u64
+    assert st_hit.misses == 2u64
+    assert st_hit.in_use == 1u64
+    assert st_hit.idle == 1u64
+
+    // Second acquire reuses the remaining idle buffer -> hit
+    match (try pool.acquire(256u64)) {
+        .Ok(l4) => {
+            assert l4.size_class == 256u64
+            assert l4.buf.len() == 256u64
+            for i in 0u64..256u64 {
+                assert l4.buf[i] == 0.0f32
+            }
+            assert pool.stats().hits == 2u64
+            assert pool.stats().idle == 0u64
+            assert pool.stats().in_use == 2u64
+            pool.release(move l3)
+            pool.release(move l4)
+        }
+        .Err(_) => {
+            pool.discard(move l3)
+            assert false
+        }
+    }
+
+    assert pool.stats().idle == 2u64
+    assert pool.stats().in_use == 0u64
+}
+
+test "TensorScratchPool separates size classes and supports discard" {
+    let pool = TensorScratchPool.new(4u64, 2u64)?
+
+    let small = pool.acquire(128u64)?
+    match (try pool.acquire(300u64)) {
+        .Ok(medium) => {
+            assert small.size_class == 256u64
+            assert medium.size_class == 512u64
+            assert pool.stats().misses == 2u64
+            assert pool.stats().in_use == 2u64
+
+            // Return small to idle, discard medium
+            pool.release(move small)
+            pool.discard(move medium)
+        }
+        .Err(_) => {
+            pool.discard(move small)
+            assert false
+        }
+    }
+
+    let st = pool.stats()
+    assert st.idle == 1u64
+    assert st.in_use == 0u64
+
+    // Acquiring 512 class must miss (since medium was discarded), while 256 hits
+    let medium2 = pool.acquire(400u64)?
+    assert medium2.size_class == 512u64
+    assert pool.stats().misses == 3u64
+    assert pool.stats().hits == 0u64
+
+    match (try pool.acquire(64u64)) {
+        .Ok(small2) => {
+            assert small2.size_class == 256u64
+            assert pool.stats().hits == 1u64
+            pool.discard(move medium2)
+            pool.discard(move small2)
+        }
+        .Err(_) => {
+            pool.discard(move medium2)
+            assert false
+        }
+    }
+
+    let st_end = pool.stats()
+    assert st_end.idle == 0u64
+    assert st_end.in_use == 0u64
+}
+
+test "TensorScratchPool respects max_total bound" {
+    let pool = TensorScratchPool.new(2u64, 2u64)?
+    let a = pool.acquire(10u64)?
+    match (try pool.acquire(10u64)) {
+        .Ok(b) => {
+            // Pool is at capacity (2/2 in_use); third acquire must fail with pool.Error
+            match (try pool.acquire(10u64)) {
+                .Ok(extra) => {
+                    pool.discard(move extra)
+                    pool.discard(move a)
+                    pool.discard(move b)
+                    assert false
+                }
+                .Err(_) => {
+                    // Releasing one slot allows acquiring again (and hits the released buffer)
+                    pool.release(move a)
+                    match (try pool.acquire(10u64)) {
+                        .Ok(c) => {
+                            assert pool.stats().hits == 1u64
+                            pool.release(move b)
+                            pool.release(move c)
+                        }
+                        .Err(_) => {
+                            pool.discard(move b)
+                            assert false
+                        }
+                    }
+                }
+            }
+        }
+        .Err(_) => {
+            pool.discard(move a)
+            assert false
+        }
+    }
+}

@@ -133,7 +133,7 @@ jobs:
           bandage --version
           blood pkg fetch
           blood check --all-errors
-          blood lint src
+          blood lint
           BLOOD_TEST_VM=1 blood test
           blood test --engine native
           bandage

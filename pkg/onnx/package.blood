@@ -1,14 +1,15 @@
 /// `onnx`: pure-Blood ONNX protobuf (`ModelProto`) decoder, static-slot graph compiler,
-/// and `pkg/blas`-backed inference engine with cache-blocked `FastBlas` + parallel INT8 GEMM kernels.
+/// size-classed `TensorScratchPool`, and `pkg/blas`-backed inference engine with cache-blocked
+/// `FastBlas` + parallel INT8 GEMM kernels.
 /// Zero `unsafe`, zero FFI, zero I/O (`caps: [.Scheduler]`).
 Package {
     name: "onnx"
-    version: "0.4.0"
+    version: "0.5.0"
     caps: [.Scheduler]
     test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
     deps: [
         Dep { name: "proto", source: .Blood, caps: [] }
         Dep { name: "blas", source: .Blood, caps: [] }
+        Dep { name: "pool", source: .Blood, caps: [] }
     ]
-    toolchain: "0.0.28"
 }

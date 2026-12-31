@@ -2,7 +2,10 @@
 
 [![BloodPkg](https://bloodpkg.org/badge/adonm/blood-onnx.svg)](https://bloodpkg.org/pkg/adonm/blood-onnx/)
 
-Pure-[Blood](https://github.com/anomalyco/blood) ONNX inference engine: protobuf `ModelProto` decoder (`pkg/proto`), static-slot graph compiler, and `pkg/blas`-backed tensor executor with L1-packed AVX2/FMA `FastBlas`/`ParBlas` and SIMD `u8x32.usdot` INT8 micro-kernels. Zero `unsafe`, zero FFI, zero I/O (`caps: [.Scheduler]`).
+Pure-[Blood](https://github.com/anomalyco/blood) ONNX inference engine workspace (`v0.5.0`, Blood `0.0.28`):
+
+- **`pkg/onnx`** (`onnx`, `caps: [.Scheduler]`, zero `unsafe`, zero FFI, zero I/O): protobuf `ModelProto` decoder (`pkg/proto`), static-slot graph compiler, bounded size-classed `TensorScratchPool` (`pkg/pool`), `pkg/blas`-backed tensor executor with L1-packed AVX2/FMA `FastBlas`/`ParBlas` and SIMD `u8x32.usdot` INT8 micro-kernels, binary compiled-graph caching, and optional `onnx.GpuAccel` service hook.
+- **`pkg/onnx_vk`** (`onnx_vk`, `caps: [.Env, .Scheduler]`): optional runtime-loaded Vulkan 1.3 compute accelerator implementing `onnx.GpuAccel` via dynamic `dlopen("libvulkan.so.1")` and pure-Blood `bnaga` WGSL-to-SPIR-V compilation, caching constant INT8/F32 weight matrices in VRAM and falling back cleanly to CPU whenever Vulkan or an eligible GPU is unavailable.
 
 ## Supported Operators
 
@@ -14,18 +17,23 @@ Pure-[Blood](https://github.com/anomalyco/blood) ONNX inference engine: protobuf
 
 ## Installation
 
-```sh
-blood pkg add github:adonm/blood-onnx@v0.4.0 --name onnx
-```
+> **Note (`v0.5.0` workspace layout):** `v0.5.0` organizes `blood-onnx` as a multi-package Blood workspace (`pkg/onnx` and `pkg/onnx_vk`) so `onnx_vk` resolves its sibling `onnx` dependency cleanly under Blood `0.0.28`. Pin `path: "pkg/onnx"` (and optionally `path: "pkg/onnx_vk"`).
 
-Or in `package.blood`:
+In `package.blood`:
 
 ```blood
 deps: [
     Dep {
         name: "onnx"
-        source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.4.0" }
+        source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.5.0", path: "pkg/onnx" }
         caps: [.Scheduler]
+    }
+    // Optional: Vulkan 1.3 GPU accelerator
+    Dep {
+        name: "onnx_vk"
+        source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.5.0", path: "pkg/onnx_vk" }
+        caps: [.Env, .Scheduler]
+        allow_ffi: true
     }
 ]
 ```
@@ -50,14 +58,50 @@ let outs = graph.run_mapped_fast(model_bytes, inputs)?
 
 `run_mapped` (custom `blas.Blas`) and `run_mapped_parallel` (`ParBlas` + `ParIntGemm`) are also available. A dynamically quantized multilingual E5-small (449 MB, 384 MB of it word embeddings) runs in about 250 MB.
 
+### Bounded `TensorScratchPool`
+
+Reuse zero-initialized `Vec<f32>` buffers across inference calls in LIFO order (power-of-two size classes starting at 256 elements) with linear-type leak prevention:
+
+```blood
+let scratch = onnx.TensorScratchPool.new()?
+let lease = scratch.acquire(1024u64)?
+// ... fill and consume lease.buf ...
+scratch.release(move lease) // or scratch.discard(move lease)
+let stats = scratch.stats()
+```
+
+### Optional Vulkan 1.3 Acceleration (`onnx_vk`)
+
+`VulkanAccel.try_open()` probes the first discrete GPU and honors `ONNX_VULKAN=0` (disable) and `ONNX_VULKAN_IGPU=1` (allow integrated GPUs). For explicit programmatic control without `std.sys.Env`, use `VulkanAccel.try_open_with(VkOptions { enabled: true, allow_igpu: false })`.
+
+```blood
+provide { onnx_vk.VkDriver } {
+    match onnx_vk.VulkanAccel.try_open() {
+        .Some(vk) => {
+            defer onnx_vk.VulkanAccel.close(move vk)
+            if vk.self_probe() {
+                provide { onnx_vk.VkGpuAccel(vk.share()) } {
+                    graph.prewarm_gpu()
+                    let outs = graph.run_with_gpu([("input", x)])?
+                }
+            }
+        }
+        .None => {
+            // Automatic CPU fallback via onnx.NoGpuAccel or graph.run_parallel(...)
+        }
+    }
+}
+```
+
 ## Development
 
 ```sh
+blood pkg fetch
 blood check --all-errors
-blood lint src
+blood lint
 BLOOD_TEST_VM=1 blood test
 blood test --engine native
-bandage
+bandage audit
 ```
 
 ## License
